@@ -584,7 +584,8 @@ describe('HTTP/2 connection setup', () => {
     await vacant.close();
     const { events, server, url } = await handlerFor(`http://localhost:${vacant.port}`);
     const upstream = http2.createServer();
-    upstream.on('stream', respondOk);
+    const sessions = new Set<http2.ServerHttp2Session>();
+    upstream.on('stream', respondOk).on('session', (session) => sessions.add(session));
     try {
       assert.equal((await fetch(url(tile(1)))).status, 502);
       const [refused] = events;
@@ -597,6 +598,9 @@ describe('HTTP/2 connection setup', () => {
       assert.deepEqual([response.status, await response.text()], [200, 'ok']);
     } finally {
       await server.close();
+      sessions.forEach((session) => {
+        session.destroy();
+      });
       await closeServer(upstream);
     }
   });

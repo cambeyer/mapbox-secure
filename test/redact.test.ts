@@ -197,19 +197,14 @@ describe('scan-only verification of compressed binary bodies', () => {
       Buffer.from([0x78, 0x9c]),
       Buffer.alloc(200_000, Buffer.from([0, 0, 0, 0xff, 0xff])),
     ]);
-    const cursor = { index: 0 };
-    const source = new Readable({
-      read() {
-        const byte = emptyBlocks.subarray(cursor.index, cursor.index + 1);
-        cursor.index += 1;
-        setImmediate(() => this.push(byte.length > 0 ? byte : null));
-      },
-    });
-    const error = await new Promise((resolve) =>
-      pipeline(source, redactor.verify(encoders.deflate.decoder()), new PassThrough().resume(), resolve),
-    );
+    const verifier = redactor.verify(encoders.deflate.decoder()).resume().on('error', ignore);
+    const trickle = (index: number): Promise<{ error: unknown; written: number }> =>
+      new Promise<unknown>((resolve) => verifier.write(emptyBlocks.subarray(index, index + 1), resolve)).then(
+        (error) => (error || index + 1 === emptyBlocks.length ? { error, written: index + 1 } : trickle(index + 1)),
+      );
+    const { error, written } = await trickle(0);
     assert.ok(error instanceof UnproductiveBodyError, String(error));
-    assert.ok(cursor.index < 10_000, `read ${cursor.index} one-byte chunks before giving up`);
+    assert.ok(written < 10_000, `wrote ${written} one-byte chunks before giving up`);
   });
 
   it('catches the token when compressed data trickles in a few bytes at a time', async () => {
