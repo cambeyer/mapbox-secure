@@ -2,6 +2,7 @@ export const PLACEHOLDER_TOKEN = 'pk.eyJ1IjoibWFwYm94LXNlY3VyZSIsImEiOiJwbGFjZWh
 export const TOKEN_HEADER = 'x-mapbox-secure-token';
 export const SKU_HEADER = 'x-mapbox-secure-sku';
 export const DEFAULT_BASE_PATH = '/mapbox';
+export const maximumTimerMs = 2_147_483_647;
 export const clientParameters: readonly string[] = ['access_token', 'sku'];
 
 export const isRasterArrayPath = (path: string): boolean => /^\/rasterarrays\/v1\//i.test(path);

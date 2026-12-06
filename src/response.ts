@@ -1,10 +1,12 @@
 import type { Transform } from 'node:stream';
 import zlib, { type Zlib } from 'node:zlib';
 import { acceptsEncoding, decodableEncodings, isBinaryContentType, responseHeaders } from './headers.ts';
+import { type ByteRange, narrowRange, sliceBody } from './range.ts';
 import type { Redactor } from './redact.ts';
 import type { UpstreamResponse } from './upstream.ts';
 
 export interface ResponsePlan {
+  status: number;
   headers: Headers;
   hasBody: boolean;
   expectedLength: number | undefined;
@@ -14,6 +16,9 @@ export interface ResponsePlan {
 
 const chunkSize = 64 * 1024;
 const brotliQuality = 4;
+const brotliWindowBits = 19;
+const bodilessStatuses = [204, 205, 304];
+const lengthlessStatuses = [204, 205];
 
 const unzipEncodings = [...decodableEncodings.filter((encoding) => encoding !== 'br'), 'x-gzip'];
 
@@ -42,7 +47,10 @@ const responseEncoderFor = (acceptEncoding: string | null) =>
           zlib.createBrotliCompress({
             chunkSize,
             flush: zlib.constants.BROTLI_OPERATION_FLUSH,
-            params: { [zlib.constants.BROTLI_PARAM_QUALITY]: brotliQuality },
+            params: {
+              [zlib.constants.BROTLI_PARAM_QUALITY]: brotliQuality,
+              [zlib.constants.BROTLI_PARAM_LGWIN]: brotliWindowBits,
+            },
           }),
       }
     : acceptsEncoding(acceptEncoding, 'gzip')
@@ -51,19 +59,32 @@ const responseEncoderFor = (acceptEncoding: string | null) =>
 
 export const planResponse = (
   upstream: UpstreamResponse,
-  method: string,
-  acceptEncoding: string | null,
-  allowRange: boolean,
-  redactor: Redactor,
+  {
+    method,
+    acceptEncoding,
+    range,
+    redactor,
+  }: { method: string; acceptEncoding: string | null; range: ByteRange | undefined; redactor: Redactor },
 ): ResponsePlan | string => {
   const { status, headers: upstreamHeaders } = upstream;
   const encoding = String(upstreamHeaders['content-encoding'] ?? 'identity')
     .trim()
     .toLowerCase();
   const codec = codecFor(encoding);
+  if (!Number.isInteger(status) || status < 200 || status > 599) return `status ${status}`;
   if (status >= 300 && status < 400 && status !== 304) return `redirect (${status})`;
   if (encoding !== 'identity' && !codec) return `content-encoding "${encoding}"`;
-  if (!allowRange && (status === 206 || upstreamHeaders['content-range'] !== undefined)) return 'partial content';
+  const window =
+    status === 206 && range && codec === undefined
+      ? narrowRange(range, upstreamHeaders['content-range'], redactor.overlap)
+      : undefined;
+  if ((status === 206 || (status !== 416 && upstreamHeaders['content-range'] !== undefined)) && !window) {
+    return 'partial content';
+  }
+  const length = upstreamHeaders['content-length'];
+  const declaredLength = length !== undefined && /^\d+$/.test(length) ? Number(length) : undefined;
+  if (window && declaredLength !== undefined && declaredLength !== window.span) return 'partial content';
+  const answer = window?.take === 0 ? 416 : status;
 
   const passthrough =
     codec !== undefined &&
@@ -73,20 +94,23 @@ export const planResponse = (
   const encoder = decodes ? responseEncoderFor(acceptEncoding) : undefined;
   const headers = responseHeaders(upstreamHeaders, redactor.text);
   const etag = headers.get('etag');
-  const length = upstreamHeaders['content-length'];
   if (decodes && etag && !etag.startsWith('W/')) headers.set('etag', `W/${etag}`);
   const outputEncoding = passthrough ? encoding : encoder?.name;
   if (outputEncoding) headers.set('content-encoding', outputEncoding);
   if (codec) headers.set('vary', 'accept-encoding');
-  if (length && (passthrough || !codec)) headers.set('content-length', length);
+  if (length && (passthrough || !codec) && !lengthlessStatuses.includes(answer)) {
+    headers.set('content-length', window ? String(window.take) : length);
+  }
+  if (window) headers.set('content-range', window.contentRange);
   return {
+    status: answer,
     headers,
-    hasBody: method !== 'HEAD' && status !== 204 && status !== 304,
+    hasBody: method !== 'HEAD' && !bodilessStatuses.includes(answer),
     emptyEncodedBody: decodes ? codec?.emptyBody : undefined,
-    expectedLength: length !== undefined && /^\d+$/.test(length) ? Number(length) : undefined,
+    expectedLength: window ? window.span : declaredLength,
     transforms: () =>
       codec === undefined
-        ? [redactor.stream()]
+        ? [redactor.stream(), ...(window ? [sliceBody(window)] : [])]
         : passthrough
           ? [redactor.verify(codec.createDecoder())]
           : [codec.createDecoder(), redactor.stream(), ...(encoder ? [encoder.create()] : [])],

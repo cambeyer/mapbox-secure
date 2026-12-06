@@ -1,6 +1,7 @@
 import { finished, pipeline, type Readable, Transform } from 'node:stream';
 import { upstreamHeaders } from './headers.ts';
 import { isBlockedPath, isMapSessionPath, isSkuTilePath, isValidSku, parseTarget, type Target } from './paths.ts';
+import { type ByteRange, parseRange, widenRange } from './range.ts';
 import { createRedactor, streamBufferBytes } from './redact.ts';
 import { planResponse, type ResponsePlan } from './response.ts';
 import { compileRules } from './rules.ts';
@@ -8,6 +9,7 @@ import {
   clientParameters,
   invalid,
   isRasterArrayPath,
+  maximumTimerMs,
   PLACEHOLDER_TOKEN,
   SKU_HEADER,
   TOKEN_HEADER,
@@ -25,7 +27,7 @@ import {
   type MapboxHandlerOptions,
   type MapboxRequestInfo,
 } from './types.ts';
-import { createHttp1Transport, createHttp2Transport, type UpstreamResponse } from './upstream.ts';
+import { afterPendingInput, createHttp1Transport, createHttp2Transport, type UpstreamResponse } from './upstream.ts';
 
 interface CoreRequest {
   method: string;
@@ -34,6 +36,7 @@ interface CoreRequest {
   ip: string | undefined;
   context: unknown;
   signal: AbortSignal;
+  uncompressed: boolean;
 }
 
 export interface CoreResponse {
@@ -51,7 +54,6 @@ const validFetchSites = (sites: readonly FetchSite[]) =>
     : invalid(
         `\`allowedFetchSites\` must be a non-empty array of ${fetchSiteValues.map((site) => `'${site}'`).join(', ')}`,
       );
-const maximumTimerMs = 2_147_483_647;
 
 export const jsonResponse = (status: number, message: string, headers: Record<string, string> = {}): CoreResponse => {
   const body = Buffer.from(JSON.stringify({ message }));
@@ -89,30 +91,66 @@ const whileConnected = <Value>(signal: AbortSignal, work: () => Awaitable<Value>
 
 const hasRepeatedParameters = (query: URLSearchParams) => new Set(query.keys()).size !== [...query.keys()].length;
 
-const streamBody = (
+const allowlistFields = (rule: string | null | undefined) =>
+  rule === undefined ? {} : { rule, allowlisted: rule !== null };
+
+const stallWatch = (timeoutMs: number, onStall: () => void) => {
+  const watch: { lastProgress: number; cancel: () => void } = {
+    lastProgress: performance.now(),
+    cancel: () => undefined,
+  };
+  const arm = (delayMs: number): void => {
+    watch.cancel = afterPendingInput(
+      delayMs,
+      () => {
+        const quiet = performance.now() - watch.lastProgress;
+        if (quiet >= timeoutMs) onStall();
+        else arm(timeoutMs - quiet);
+      },
+      { keepAlive: true },
+    );
+  };
+  arm(timeoutMs);
+  return {
+    touch: () => {
+      watch.lastProgress = performance.now();
+    },
+    stop: () => watch.cancel(),
+  };
+};
+
+export const streamBody = (
   upstream: UpstreamResponse,
   plan: ResponsePlan,
   options: {
     signal: AbortSignal;
     stalledSignal: AbortSignal;
     onProgress: () => void;
-    finish: (bytes: number, error: unknown) => void;
+    finish: (bytes: number, error: unknown, committed: boolean) => void;
   },
-): Readable => {
+): { body: Readable; streaming: Promise<boolean> } => {
   const { body: source } = upstream;
-  const tally: { settled: boolean; received: number; sent: number; error?: unknown } = {
+  const tally: { settled: boolean; committed: boolean; received: number; sent: number; error?: unknown } = {
     settled: false,
+    committed: false,
     received: 0,
     sent: 0,
+  };
+  const start = Promise.withResolvers<boolean>();
+  const commit = () => {
+    if (tally.committed) return;
+    tally.committed = true;
+    start.resolve(true);
   };
   const cancel = () => counter.destroy();
   const stall = () => counter.destroy(new Error('No progress for timeoutMs'));
   const settle = () => {
     if (tally.settled) return;
     tally.settled = true;
+    start.resolve(false);
     options.signal.removeEventListener('abort', cancel);
     options.stalledSignal.removeEventListener('abort', stall);
-    options.finish(tally.sent, tally.error);
+    options.finish(tally.sent, tally.error, tally.committed);
   };
   const cancelUnfinished = () => {
     if (!source.readableEnded && !source.destroyed) upstream.cancel();
@@ -133,9 +171,14 @@ const streamBody = (
   const counter = new Transform({
     highWaterMark: streamBufferBytes,
     transform(chunk: Buffer, _encoding, callback) {
+      commit();
       options.onProgress();
       tally.sent += chunk.length;
       callback(null, chunk);
+    },
+    flush(callback) {
+      commit();
+      callback();
     },
   });
   counter
@@ -149,13 +192,13 @@ const streamBody = (
     });
   pipeline([progress, ...plan.transforms(), counter], () => undefined);
   finished(source, (error) => {
-    if (error) progress.destroy(error);
+    if (error || !source.readableEnded) progress.destroy(error ?? new Error('Mapbox ended the response early'));
   });
   progress.once('close', cancelUnfinished);
   options.signal.addEventListener('abort', cancel, { once: true });
   options.stalledSignal.addEventListener('abort', stall, { once: true });
   source.pipe(progress);
-  return counter;
+  return { body: counter, streaming: start.promise };
 };
 
 const resolveOptions = <Principal>(options: MapboxHandlerOptions<Principal>) => {
@@ -207,10 +250,25 @@ export const createCore = <Principal>(options: MapboxHandlerOptions<Principal>):
   const emit = (event: MapboxEvent<Principal>) => {
     void new Promise((resolve) => resolve(options.onEvent?.(event))).catch(() => undefined);
   };
-  const reportError = (request: MapboxRequestInfo | undefined, error: unknown, status: number) =>
-    emit({ type: 'error', request, error, status });
-  const reportCancelled = (request: MapboxRequestInfo, stage: CancelStage, started: number, bytes = 0) =>
-    emit({ type: 'cancelled', request, stage, bytes, durationMs: elapsed(started) });
+  const scrub = (value: unknown, depth = 0): unknown => {
+    if (typeof value === 'string') return redactor.text(value);
+    if (depth > 8 || !(value instanceof Error || Array.isArray(value))) return value;
+    Object.getOwnPropertyNames(value).forEach((key) => {
+      const field: unknown = Reflect.get(value, key);
+      if (field instanceof Uint8Array) Reflect.deleteProperty(value, key);
+      else Reflect.set(value, key, scrub(field, depth + 1));
+    });
+    return value;
+  };
+  const reportError = (request: MapboxRequestInfo | undefined, error: unknown, status: number, rule?: string | null) =>
+    emit({ type: 'error', request, error: scrub(error), status, ...allowlistFields(rule) });
+  const reportCancelled = (
+    request: MapboxRequestInfo,
+    stage: CancelStage,
+    started: number,
+    bytes = 0,
+    rule?: string | null,
+  ) => emit({ type: 'cancelled', request, stage, bytes, durationMs: elapsed(started), ...allowlistFields(rule) });
 
   const deny = (
     request: MapboxRequestInfo,
@@ -223,13 +281,13 @@ export const createCore = <Principal>(options: MapboxHandlerOptions<Principal>):
     return jsonResponse(status, message, headers);
   };
 
-  const fail = (request: MapboxRequestInfo, error: unknown, status: number, message: string) => {
-    reportError(request, error, status);
+  const fail = (request: MapboxRequestInfo, error: unknown, status: number, message: string, rule?: string | null) => {
+    reportError(request, error, status, rule);
     return new Outcome(jsonResponse(status, message));
   };
 
-  const cancelled = (request: MapboxRequestInfo, stage: CancelStage, started: number) => {
-    reportCancelled(request, stage, started);
+  const cancelled = (request: MapboxRequestInfo, stage: CancelStage, started: number, rule?: string | null) => {
+    reportCancelled(request, stage, started, 0, rule);
     return new Outcome(jsonResponse(499, 'Client closed request'));
   };
 
@@ -267,7 +325,8 @@ export const createCore = <Principal>(options: MapboxHandlerOptions<Principal>):
     request: CoreRequest,
     authorized: AuthorizedRequestInfo<Principal>,
     target: Target,
-    allowRange: boolean,
+    range: ByteRange | undefined,
+    rule: string | null,
     started: number,
   ) => {
     const search = [
@@ -277,32 +336,27 @@ export const createCore = <Principal>(options: MapboxHandlerOptions<Principal>):
     ]
       .filter(Boolean)
       .join('&');
-    if (request.signal.aborted) throw cancelled(authorized, 'authorizing', started);
+    if (request.signal.aborted) throw cancelled(authorized, 'authorizing', started, rule);
     const abort = new AbortController();
-    const stalled = setTimeout(() => abort.abort(new Error('No progress from Mapbox')), settings.timeoutMs);
+    const watch = stallWatch(settings.timeoutMs, () => abort.abort(new Error('No progress from Mapbox')));
     const onClientAbort = () => abort.abort(request.signal.reason);
     request.signal.addEventListener('abort', onClientAbort, { once: true });
     const upstream = await transport(upstreamUrl(target.path, search), {
       method: authorized.method,
-      headers: upstreamHeaders(request.headers, options.referer, allowRange),
+      headers: upstreamHeaders(request.headers, options.referer, range && widenRange(range, redactor.overlap)),
       signal: abort.signal,
     })
       .finally(() => request.signal.removeEventListener('abort', onClientAbort))
       .catch((error: unknown) => {
-        clearTimeout(stalled);
+        watch.stop();
         throw request.signal.aborted
-          ? cancelled(authorized, 'awaiting-upstream', started)
+          ? cancelled(authorized, 'awaiting-upstream', started, rule)
           : abort.signal.aborted
-            ? fail(authorized, error, 504, 'Mapbox did not respond in time')
-            : fail(authorized, error, 502, 'Could not reach Mapbox');
+            ? fail(authorized, error, 504, 'Mapbox did not respond in time', rule)
+            : fail(authorized, error, 502, 'Could not reach Mapbox', rule);
       });
-    stalled.refresh();
-    return {
-      upstream,
-      stalledSignal: abort.signal,
-      release: () => clearTimeout(stalled),
-      refresh: () => stalled.refresh(),
-    };
+    watch.touch();
+    return { upstream, stalledSignal: abort.signal, release: watch.stop, touch: watch.touch };
   };
 
   const forward = async (
@@ -312,30 +366,31 @@ export const createCore = <Principal>(options: MapboxHandlerOptions<Principal>):
     rule: string | null,
     started: number,
   ): Promise<CoreResponse> => {
-    const allowRange = isRasterArrayPath(target.path);
-    const { upstream, stalledSignal, release, refresh } = await openUpstream(
+    const range = isRasterArrayPath(target.path) ? parseRange(request.headers.get('range')) : undefined;
+    const { upstream, stalledSignal, release, touch } = await openUpstream(
       request,
       authorized,
       target,
-      allowRange,
+      range,
+      rule,
       started,
     );
-    const { status } = upstream;
-    const plan = planResponse(
-      upstream,
-      authorized.method,
-      request.headers.get('accept-encoding'),
-      allowRange,
+    const plan = planResponse(upstream, {
+      method: authorized.method,
+      acceptEncoding: request.uncompressed ? null : request.headers.get('accept-encoding'),
+      range,
       redactor,
-    );
+    });
     if (typeof plan === 'string') {
       release();
       upstream.cancel();
-      throw fail(authorized, new Error(`Unexpected upstream ${plan}`), 502, 'Unexpected response from Mapbox');
+      throw fail(authorized, new Error(`Unexpected upstream ${plan}`), 502, 'Unexpected response from Mapbox', rule);
     }
-    const report = (bytes: number, error: unknown) => {
-      if (request.signal.aborted) return reportCancelled(authorized, 'streaming', started, bytes);
-      if (error !== undefined) return reportError(authorized, error, status);
+    const { status } = plan;
+    const failedStatus = (committed: boolean) => (committed ? status : stalledSignal.aborted ? 504 : 502);
+    const report = (bytes: number, error: unknown, committed: boolean) => {
+      if (request.signal.aborted) return reportCancelled(authorized, 'streaming', started, bytes, rule);
+      if (error !== undefined) return reportError(authorized, error, failedStatus(committed), rule);
       emit({
         type: 'completed',
         request: authorized,
@@ -346,25 +401,25 @@ export const createCore = <Principal>(options: MapboxHandlerOptions<Principal>):
         durationMs: elapsed(started),
       });
     };
-    const finish = (bytes: number, error: unknown) => {
-      release();
-      report(bytes, error);
-    };
     if (!plan.hasBody) {
       finished(upstream.body.resume(), release);
-      report(0, undefined);
+      report(0, undefined, true);
       return { status, headers: plan.headers, body: null };
     }
-    return {
-      status,
-      headers: plan.headers,
-      body: streamBody(upstream, plan, {
-        signal: request.signal,
-        stalledSignal,
-        onProgress: refresh,
-        finish,
-      }),
-    };
+    const { body, streaming } = streamBody(upstream, plan, {
+      signal: request.signal,
+      stalledSignal,
+      onProgress: touch,
+      finish: (bytes, error, committed) => {
+        release();
+        report(bytes, error, committed);
+      },
+    });
+    if (await streaming) return { status, headers: plan.headers, body };
+    if (request.signal.aborted) return jsonResponse(499, 'Client closed request');
+    return stalledSignal.aborted
+      ? jsonResponse(504, 'Mapbox did not respond in time')
+      : jsonResponse(502, 'Mapbox ended the response early');
   };
 
   const findRule = (request: AuthorizedRequestInfo<Principal>) =>

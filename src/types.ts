@@ -72,11 +72,23 @@ export type MapboxEvent<Principal = unknown> =
       type: 'cancelled';
       request: MapboxRequestInfo;
       stage: CancelStage;
+      /** Bytes written to the response before the browser went away (some may not have reached it). */
       bytes: number;
       durationMs: number;
+      /** Set once the allowlist was checked, as on `completed`. */
+      rule?: string | null;
+      allowlisted?: boolean;
     }
   | { type: 'denied'; request: MapboxRequestInfo; reason: DenyReason; status: number }
-  | { type: 'error'; request: MapboxRequestInfo | undefined; error: unknown; status: number };
+  | {
+      type: 'error';
+      request: MapboxRequestInfo | undefined;
+      error: unknown;
+      status: number;
+      /** Set once the allowlist was checked, as on `completed`. */
+      rule?: string | null;
+      allowlisted?: boolean;
+    };
 
 export interface MapboxHandlerOptions<Principal> {
   /** Your real Mapbox token. Never leaves the server. */

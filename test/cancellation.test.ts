@@ -2,8 +2,10 @@ import assert from 'node:assert/strict';
 import http, { type IncomingMessage } from 'node:http';
 import http2 from 'node:http2';
 import type { Socket } from 'node:net';
+import { Readable } from 'node:stream';
 import { after, before, beforeEach, describe, it } from 'node:test';
 import zlib from 'node:zlib';
+import { streamBody } from '../src/handler.ts';
 import { createMapboxHandler, type MapboxEvent, type MapboxHandlerOptions, rules } from '../src/index.ts';
 import {
   closeServer,
@@ -67,7 +69,7 @@ const gzipForever: Behaviour = (response, call) => {
     if (!isOpen(response, call)) return;
     gzip.write(chunk);
     gzip.flush(() => {
-      call.bytesWritten += chunk.length;
+      if (isOpen(response, call)) call.bytesWritten += chunk.length;
     });
     setTimeout(writeChunk, 5);
   };
@@ -444,5 +446,48 @@ describe('browsers that leave early', () => {
       await server.close();
       await mock.close();
     }
+  });
+});
+
+describe('upstream bodies that stop without ending', () => {
+  it('fails a body Mapbox abandons while the browser is not reading, instead of waiting for timeoutMs', async () => {
+    const source = new Readable({
+      read: ignore,
+      destroy(error, callback) {
+        this.push(null);
+        callback(error);
+      },
+    });
+    const outcome: { error?: unknown } = {};
+    const { body } = streamBody(
+      { status: 200, headers: {}, body: source, complete: () => true, cancel: () => source.destroy() },
+      {
+        status: 200,
+        headers: new Headers(),
+        hasBody: true,
+        expectedLength: undefined,
+        emptyEncodedBody: undefined,
+        transforms: () => [],
+      },
+      {
+        signal: new AbortController().signal,
+        stalledSignal: new AbortController().signal,
+        onProgress: ignore,
+        finish: (_bytes, error) => {
+          outcome.error = error;
+        },
+      },
+    );
+    const feed = async (): Promise<void> => {
+      if (source.isPaused()) return;
+      source.push(Buffer.alloc(16_384, 1));
+      await new Promise(setImmediate);
+      return feed();
+    };
+    await feed();
+    assert.equal(source.readableLength, 0, 'everything Mapbox sent was handed on before the browser stopped reading');
+    source.destroy();
+    await until(() => outcome.error !== undefined, 500);
+    body.destroy();
   });
 });

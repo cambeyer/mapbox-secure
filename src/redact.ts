@@ -31,6 +31,7 @@ export class TokenInBodyError extends Error {
 }
 
 export interface Redactor {
+  overlap: number;
   text: (value: string) => string;
   stream: () => Transform;
   verify: (decoder: Transform & Zlib) => Transform;
@@ -106,6 +107,7 @@ export const createRedactor = (token: string): Redactor => {
   };
 
   return {
+    overlap,
     text: (value) =>
       segments.reduce((result, { secretText, redactedText }) => result.replaceAll(secretText, redactedText), value),
 

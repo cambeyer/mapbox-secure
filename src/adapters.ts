@@ -10,7 +10,9 @@ export interface HandlerExtras {
   /** Exposed to hooks as `request.context`. Defaults to the Node request or web `Request`. */
   context?: unknown;
   /** Exposed as `request.ip`. Defaults to Express `req.ip`, then the socket address (none for `handleRequest`). */
-  ip?: string;
+  ip?: string | undefined;
+  /** Send bodies uncompressed, for hosts that drop `Content-Encoding` (Next.js route handlers). Default `false`. */
+  uncompressed?: boolean | undefined;
 }
 
 type NodeRequest = IncomingMessage | Http2ServerRequest;
@@ -36,14 +38,18 @@ type ExpressRequest = NodeRequest & { baseUrl?: unknown; originalUrl?: unknown; 
 const notMounted = (basePath: string) =>
   jsonResponse(404, `Not found: this mapbox-secure handler serves paths under "${basePath || '/'}"`);
 
+const mountPath = (request: ExpressRequest, url: string): string => {
+  if (typeof request.baseUrl === 'string') return request.baseUrl;
+  const { originalUrl } = request;
+  return typeof originalUrl === 'string' && originalUrl !== url && originalUrl.endsWith(url)
+    ? originalUrl.slice(0, originalUrl.length - url.length)
+    : '';
+};
+
 const nodeTarget = (request: ExpressRequest, basePath: string): string | null => {
   const url = request.url ?? '/';
-  const mountedByExpress =
-    basePath !== '' &&
-    typeof request.originalUrl === 'string' &&
-    typeof request.baseUrl === 'string' &&
-    trimTrailingSlashes(request.baseUrl).endsWith(basePath);
-  return stripBasePath(url, basePath) ?? (mountedByExpress ? url : null);
+  const mountedAtBasePath = basePath !== '' && trimTrailingSlashes(mountPath(request, url)).endsWith(basePath);
+  return mountedAtBasePath ? url : stripBasePath(url, basePath);
 };
 
 const send = (request: NodeRequest, response: ResponseTarget, result: CoreResponse, aborted: boolean) => {
@@ -84,6 +90,7 @@ const handleNode = async (
             ip: extras.ip ?? (typeof request.ip === 'string' ? request.ip : request.socket?.remoteAddress),
             context: 'context' in extras ? extras.context : request,
             signal: abort.signal,
+            uncompressed: extras.uncompressed === true,
           });
     send(request, response, result, abort.signal.aborted);
   } catch {
@@ -131,6 +138,7 @@ const handleRequest = async (
           ip: extras.ip,
           context: 'context' in extras ? extras.context : request,
           signal: abort.signal,
+          uncompressed: extras.uncompressed === true,
         });
   const { status, headers, body } = result;
   if (body instanceof Readable) return new Response(toWebStream(body, abort), { status, headers });

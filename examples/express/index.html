@@ -54,7 +54,7 @@
     </aside>
     <script src="/vendor/mapbox-gl/mapbox-gl.js"></script>
     <script type="module">
-      import { PLACEHOLDER_TOKEN, secureMapbox } from 'mapbox-secure/client';
+      import { PLACEHOLDER_TOKEN, secureMapbox, TOKEN_HEADER } from 'mapbox-secure/client';
 
       const status = document.querySelector('#status');
       const user = await fetch('/api/me').then((response) => response.json());
@@ -74,10 +74,10 @@
             }
           : {},
       );
-      const showToken = () => {
-        const token = mapboxgl.accessToken ?? '';
-        document.querySelector('#token').textContent =
-          token === PLACEHOLDER_TOKEN ? `placeholder (useless): ${token.slice(0, 24)}…` : `short-lived, only valid here: ${token.slice(0, 24)}…`;
+      const showToken = (token) => {
+        document.querySelector('#token').textContent = token
+          ? `short-lived, only valid here: ${token.slice(0, 24)}…`
+          : `placeholder (useless): ${PLACEHOLDER_TOKEN.slice(0, 24)}…`;
       };
       document.querySelector('#base-url').textContent = secure.baseUrl;
       document.querySelector('#try-blocked').addEventListener('click', async () => {
@@ -87,7 +87,8 @@
 
       try {
         await secure.ready;
-        showToken();
+        const { headers = {} } = await secure.transformRequest(`${secure.baseUrl}/styles/v1/mapbox/standard`);
+        showToken(headers[TOKEN_HEADER]);
         const map = new mapboxgl.Map({
           container: 'map',
           style: 'mapbox://styles/mapbox/standard',
@@ -100,7 +101,7 @@
           status.textContent = event.error?.status === 401 ? 'Sign in to see the map.' : String(event.error?.message);
         });
       } catch (error) {
-        showToken();
+        showToken(undefined);
         status.textContent = error.message;
       }
     </script>

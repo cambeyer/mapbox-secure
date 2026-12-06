@@ -74,6 +74,16 @@ describe('client tokens', () => {
     assert.equal(previous.verify(rotated.issue({ sub: 'user' }).token), null);
   });
 
+  it('refuses lifetimes and clock skews that would let tokens live forever', () => {
+    [Number.NaN, Number.POSITIVE_INFINITY, -1, '30' as unknown as number].forEach((clockSkewSeconds) => {
+      assert.throws(() => createClientTokens({ secret, clockSkewSeconds }), /clockSkewSeconds/);
+    });
+    [Number.NaN, Number.POSITIVE_INFINITY, 0, '900' as unknown as number].forEach((ttlSeconds) => {
+      assert.throws(() => createClientTokens({ secret, ttlSeconds }), /ttlSeconds/);
+      assert.throws(() => createClientTokens({ secret }).issue({ sub: 'user' }, { ttlSeconds }), /ttlSeconds/);
+    });
+  });
+
   it('refuses weak secrets and Mapbox tokens as secrets', () => {
     assert.throws(() => createClientTokens({ secret: 'short' }), /at least 32/);
     assert.throws(

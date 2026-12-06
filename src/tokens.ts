@@ -35,6 +35,8 @@ const tokenType = 'mbs1';
 
 const sign = (secret: string, data: string) => createHmac('sha256', secret).update(data).digest();
 
+const isFiniteNumber = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value);
+
 const parseClaims = (payload: string): Record<string, unknown> | null => {
   try {
     const claims: unknown = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
@@ -57,7 +59,10 @@ export const createClientTokens = ({
   if (secrets.some((candidate) => /^[pst]k\.[\w-]+\.[\w-]+$/.test(candidate))) {
     invalid('the client-token secret looks like a Mapbox token; use a separate random secret');
   }
-  if (!(ttlSeconds > 0)) invalid('ttlSeconds must be positive');
+  if (!(isFiniteNumber(ttlSeconds) && ttlSeconds > 0)) invalid('ttlSeconds must be a positive number');
+  if (!(isFiniteNumber(clockSkewSeconds) && clockSkewSeconds >= 0)) {
+    invalid('clockSkewSeconds must be a number of seconds, 0 or more');
+  }
 
   return {
     issue: (claims, options) => {
@@ -65,7 +70,7 @@ export const createClientTokens = ({
         invalid('tokens.issue() needs a non-empty string `sub`');
       }
       const lifetime = options?.ttlSeconds ?? ttlSeconds;
-      if (!(lifetime > 0)) invalid('ttlSeconds must be positive');
+      if (!(isFiniteNumber(lifetime) && lifetime > 0)) invalid('ttlSeconds must be a positive number');
       const issuedAt = Math.floor(Date.now() / 1000);
       const expiresAt = issuedAt + Math.ceil(lifetime);
       const unsigned = `pk.${Buffer.from(JSON.stringify({ ...claims, typ: tokenType, iat: issuedAt, exp: expiresAt })).toString('base64url')}`;

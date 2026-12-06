@@ -2,6 +2,7 @@ import {
   clientParameters,
   DEFAULT_BASE_PATH,
   isRasterArrayPath,
+  maximumTimerMs,
   PLACEHOLDER_TOKEN,
   SKU_HEADER,
   TOKEN_HEADER,
@@ -11,13 +12,28 @@ import {
 
 export { PLACEHOLDER_TOKEN, SKU_HEADER, TOKEN_HEADER };
 
-export interface MapboxGlNamespace {
+/** The `mapbox-gl` default export (`import mapboxgl from 'mapbox-gl'`, or the `mapboxgl` script-tag global). */
+export interface MapboxGlProperties {
   accessToken: string | null | undefined;
   baseApiUrl: string | null | undefined;
   dracoUrl?: string;
   meshoptUrl?: string;
   buildingGenUrl?: string;
 }
+
+/** The `mapbox-gl/esm` module (`import * as mapboxgl from 'mapbox-gl/esm'`). */
+export interface MapboxGlFunctions {
+  setAccessToken: (token: string) => void;
+  setBaseApiUrl: (url: string) => void;
+  getDracoUrl?: () => string;
+  setDracoUrl?: (url: string) => void;
+  getMeshoptUrl?: () => string;
+  setMeshoptUrl?: (url: string) => void;
+  getBuildingGenUrl?: () => string;
+  setBuildingGenUrl?: (url: string) => void;
+}
+
+export type MapboxGlNamespace = MapboxGlProperties | MapboxGlFunctions | { default: MapboxGlProperties };
 
 export type ClientTokenResponse = string | { token: string; expiresAt?: number | string };
 
@@ -26,7 +42,7 @@ export interface SecureMapboxOptions {
   baseUrl?: string;
   /** Per-user token mode: fetch a short-lived token from your backend. Omit to use your session cookie. */
   getToken?: () => Promise<ClientTokenResponse>;
-  /** Called when a background token refresh fails (it keeps retrying). */
+  /** Called whenever fetching a token in the background fails. */
   onTokenError?: (error: unknown) => void;
   /** Where GL JS's public WebAssembly decoders load from. Default `https://api.mapbox.com`; `false` keeps your origin. */
   staticAssetsOrigin?: string | false;
@@ -44,14 +60,30 @@ export interface SecureMapbox {
   /** Pass as the Map `transformRequest` option. */
   transformRequest: (url: string, resourceType?: string) => RequestParameters | Promise<RequestParameters>;
   refreshToken: () => Promise<void>;
+  /** Stops refreshing and forgets the per-user token, e.g. on logout or unmount. */
   stop: () => void;
 }
 
 const minimumDelayMs = 1_000;
 const expiryMarginMs = 30_000;
 const initialBackoffMs = 2_000;
-const maximumBackoffMs = 60_000;
+const maximumBackoffMs = 10_000;
 const requestRefreshMarginMs = 5_000;
+const assetAccessors = {
+  dracoUrl: ['getDracoUrl', 'setDracoUrl'],
+  meshoptUrl: ['getMeshoptUrl', 'setMeshoptUrl'],
+  buildingGenUrl: ['getBuildingGenUrl', 'setBuildingGenUrl'],
+} as const;
+
+type AssetKey = keyof typeof assetAccessors;
+
+const parseUrl = (value: string, base?: string): URL | undefined => {
+  try {
+    return new URL(value, base);
+  } catch {
+    return undefined;
+  }
+};
 
 const decodeClaims = (token: string): { iat?: unknown; exp?: unknown } => {
   try {
@@ -69,7 +101,7 @@ const parseTokenResponse = (response: ClientTokenResponse) => {
   const token = typeof response === 'string' ? response : response?.token;
   if (typeof token !== 'string' || token === '') throw new Error('mapbox-secure: getToken() returned no token');
   if (token.startsWith('s')) {
-    throw new Error('mapbox-secure: getToken() returned a token starting with "s", which GL JS refuses');
+    throw new Error('mapbox-secure: getToken() returned a secret token; return a per-user token from tokens.issue()');
   }
   const declared = typeof response === 'string' ? undefined : response.expiresAt;
   const declaredAt = typeof declared === 'string' ? Date.parse(declared) : declared;
@@ -82,8 +114,40 @@ const parseTokenResponse = (response: ClientTokenResponse) => {
   };
 };
 
+const refreshDelay = (remaining: number) =>
+  Math.max(remaining / 2, Math.min(remaining * 0.75, remaining - expiryMarginMs));
+
+const configure = (namespace: MapboxGlNamespace) => {
+  const { default: unwrapped } = namespace as { default?: unknown };
+  const gl = (typeof unwrapped === 'object' && unwrapped !== null ? unwrapped : namespace) as Partial<
+    MapboxGlProperties & MapboxGlFunctions
+  >;
+  const setters = typeof gl.setBaseApiUrl === 'function' && typeof gl.setAccessToken === 'function';
+  return {
+    point: (baseUrl: string) => {
+      if (setters) {
+        gl.setBaseApiUrl?.(baseUrl);
+        gl.setAccessToken?.(PLACEHOLDER_TOKEN);
+        return;
+      }
+      gl.baseApiUrl = baseUrl;
+      gl.accessToken = PLACEHOLDER_TOKEN;
+      if (gl.baseApiUrl !== baseUrl || gl.accessToken !== PLACEHOLDER_TOKEN) {
+        throw new TypeError(
+          "mapbox-secure: could not configure Mapbox GL JS; pass the 'mapbox-gl' default export or the 'mapbox-gl/esm' module",
+        );
+      }
+    },
+    asset: (key: AssetKey) => (setters ? gl[assetAccessors[key][0]]?.() : gl[key]),
+    setAsset: (key: AssetKey, url: string) => {
+      if (setters) gl[assetAccessors[key][1]]?.(url);
+      else gl[key] = url;
+    },
+  };
+};
+
 export const secureMapbox = (mapboxgl: MapboxGlNamespace, options: SecureMapboxOptions = {}): SecureMapbox => {
-  const resolved = URL.parse(options.baseUrl ?? DEFAULT_BASE_PATH, globalThis.location?.href);
+  const resolved = parseUrl(options.baseUrl ?? DEFAULT_BASE_PATH, globalThis.location?.href);
   if (!resolved) {
     throw new TypeError('mapbox-secure: secureMapbox() must run in the browser (or be given an absolute baseUrl)');
   }
@@ -92,15 +156,15 @@ export const secureMapbox = (mapboxgl: MapboxGlNamespace, options: SecureMapboxO
   }
   const basePath = trimTrailingSlashes(resolved.pathname);
   const baseUrl = `${resolved.origin}${basePath}`;
-  mapboxgl.baseApiUrl = baseUrl;
-  mapboxgl.accessToken = PLACEHOLDER_TOKEN;
+  const gl = configure(mapboxgl);
+  gl.point(baseUrl);
 
   if (options.staticAssetsOrigin !== false) {
     const cdn = new URL(options.staticAssetsOrigin ?? 'https://api.mapbox.com').origin;
-    (['dracoUrl', 'meshoptUrl', 'buildingGenUrl'] as const).forEach((key) => {
-      const current = URL.parse(String(mapboxgl[key]));
+    (Object.keys(assetAccessors) as AssetKey[]).forEach((key) => {
+      const current = parseUrl(String(gl.asset(key)));
       if (current?.origin === resolved.origin && current.pathname.startsWith('/mapbox-gl-js/')) {
-        mapboxgl[key] = `${cdn}${current.pathname}`;
+        gl.setAsset(key, `${cdn}${current.pathname}`);
       }
     });
   }
@@ -111,18 +175,31 @@ export const secureMapbox = (mapboxgl: MapboxGlNamespace, options: SecureMapboxO
   const state: {
     token: string;
     expiresAt?: number | undefined;
+    refreshAt: number;
     inflight?: Promise<void> | undefined;
     timer?: ReturnType<typeof setTimeout> | undefined;
     backoff: number;
     retryAt: number;
     stopped: boolean;
+    waiting: (() => void)[];
     reportedSessions: Set<string>;
   } = {
     token: PLACEHOLDER_TOKEN,
+    refreshAt: 0,
     backoff: initialBackoffMs,
     retryAt: 0,
     stopped: false,
+    waiting: [],
     reportedSessions: new Set(),
+  };
+
+  const valid = (marginMs: number) =>
+    state.token !== PLACEHOLDER_TOKEN && (state.expiresAt === undefined || state.expiresAt - Date.now() >= marginMs);
+
+  const release = () => {
+    state.waiting.splice(0).forEach((resume) => {
+      resume();
+    });
   };
 
   const schedule = (delay: number) => {
@@ -130,24 +207,37 @@ export const secureMapbox = (mapboxgl: MapboxGlNamespace, options: SecureMapboxO
     state.timer =
       state.stopped || !getToken
         ? undefined
-        : setTimeout(() => void refreshToken().catch(reportError), Math.max(minimumDelayMs, delay));
+        : setTimeout(
+            () => {
+              state.timer = undefined;
+              refreshToken().catch(reportError);
+            },
+            Math.min(maximumTimerMs, Math.max(minimumDelayMs, delay)),
+          );
   };
 
   const refreshToken = (): Promise<void> => {
-    if (!getToken) return Promise.resolve();
+    if (!getToken || state.stopped) return Promise.resolve();
     state.inflight ??= Promise.resolve()
       .then(getToken)
       .then(parseTokenResponse)
       .then(
         ({ token, expiresAt }) => {
-          Object.assign(state, { token, expiresAt, backoff: initialBackoffMs, retryAt: 0 });
-          mapboxgl.accessToken = token;
-          const remaining = (expiresAt ?? Number.POSITIVE_INFINITY) - Date.now();
-          if (Number.isFinite(remaining)) schedule(Math.min(remaining * 0.75, remaining - expiryMarginMs));
+          if (state.stopped) return;
+          const delay = refreshDelay((expiresAt ?? Number.POSITIVE_INFINITY) - Date.now());
+          Object.assign(state, {
+            token,
+            expiresAt,
+            refreshAt: Date.now() + delay,
+            backoff: initialBackoffMs,
+            retryAt: 0,
+          });
+          if (Number.isFinite(delay)) schedule(delay);
+          release();
         },
         (error: unknown) => {
-          schedule(state.backoff);
           state.retryAt = Date.now() + state.backoff;
+          if (state.waiting.length > 0 || valid(0)) schedule(state.backoff);
           state.backoff = Math.min(state.backoff * 2, maximumBackoffMs);
           throw error;
         },
@@ -158,11 +248,26 @@ export const secureMapbox = (mapboxgl: MapboxGlNamespace, options: SecureMapboxO
     return state.inflight;
   };
 
-  const expiringWithin = (milliseconds: number) =>
-    state.expiresAt !== undefined && state.expiresAt - Date.now() < milliseconds;
+  const nextToken = (): Promise<void> => {
+    if (state.stopped) return Promise.resolve();
+    const waiting = new Promise<void>((resume) => state.waiting.push(resume));
+    if (state.timer === undefined && state.inflight === undefined) schedule(state.retryAt - Date.now());
+    return waiting;
+  };
+
+  const freshToken = (): Promise<void> => {
+    const fallBack = () => (valid(0) ? undefined : nextToken());
+    if (state.inflight !== undefined) return state.inflight.catch(fallBack);
+    if (Date.now() < state.retryAt) return Promise.resolve(fallBack());
+    return refreshToken().catch((error: unknown) => {
+      reportError(error);
+      return fallBack();
+    });
+  };
 
   const onVisible = () => {
-    if (browserDocument?.visibilityState === 'visible' && expiringWithin(expiryMarginMs * 2)) {
+    const now = Date.now();
+    if (browserDocument?.visibilityState === 'visible' && now >= state.refreshAt && now >= state.retryAt) {
       refreshToken().catch(reportError);
     }
   };
@@ -186,11 +291,24 @@ export const secureMapbox = (mapboxgl: MapboxGlNamespace, options: SecureMapboxO
     );
   };
 
-  const build = (url: string): RequestParameters => {
-    const parsed = new URL(url);
+  const endpointUrl = (url: string) => {
+    const parsed = parseUrl(url);
+    return parsed?.origin === resolved.origin &&
+      (parsed.pathname === basePath || parsed.pathname.startsWith(`${basePath}/`))
+      ? parsed
+      : undefined;
+  };
+
+  const build = (parsed: URL): RequestParameters => {
     const sku = parsed.searchParams.get('sku');
-    if (sku && (!getToken || (state.token !== PLACEHOLDER_TOKEN && !expiringWithin(0)))) reportSession(sku);
-    if (isRasterArrayPath(parsed.pathname.slice(basePath.length))) return { url };
+    if (sku && (!getToken || valid(0))) reportSession(sku);
+    if (isRasterArrayPath(parsed.pathname.slice(basePath.length))) {
+      if (getToken && state.token !== PLACEHOLDER_TOKEN) {
+        const search = withoutParameters(parsed.search, ['access_token']);
+        parsed.search = `?${[search, `access_token=${encodeURIComponent(state.token)}`].filter(Boolean).join('&')}`;
+      }
+      return { url: parsed.href };
+    }
     const search = withoutParameters(parsed.search, clientParameters);
     parsed.search = search ? `?${search}` : '';
     return {
@@ -202,22 +320,19 @@ export const secureMapbox = (mapboxgl: MapboxGlNamespace, options: SecureMapboxO
   return {
     baseUrl,
     ready,
-    transformRequest: (url) =>
-      url !== baseUrl && !url.startsWith(`${baseUrl}/`)
-        ? { url }
-        : getToken &&
-            Date.now() >= state.retryAt &&
-            (state.token === PLACEHOLDER_TOKEN || expiringWithin(requestRefreshMarginMs))
-          ? refreshToken().then(
-              () => build(url),
-              () => build(url),
-            )
-          : build(url),
+    transformRequest: (url) => {
+      const parsed = endpointUrl(url);
+      if (!parsed) return { url };
+      if (!getToken || state.stopped || valid(requestRefreshMarginMs)) return build(parsed);
+      return freshToken().then(() => build(parsed));
+    },
     refreshToken,
     stop: () => {
       state.stopped = true;
       clearTimeout(state.timer);
+      Object.assign(state, { timer: undefined, token: PLACEHOLDER_TOKEN, expiresAt: undefined });
       browserDocument?.removeEventListener('visibilitychange', onVisible);
+      release();
     },
   };
 };

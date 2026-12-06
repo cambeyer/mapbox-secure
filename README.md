@@ -8,7 +8,7 @@
 <p align="center">
   <a href="https://www.npmjs.com/package/mapbox-secure"><img alt="npm" src="https://img.shields.io/npm/v/mapbox-secure.svg" /></a>
   <a href="https://github.com/cambeyer/mapbox-secure/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/cambeyer/mapbox-secure/actions/workflows/ci.yml/badge.svg" /></a>
-  <img alt="Node.js" src="https://img.shields.io/badge/node-%E2%89%A522.12-339933" />
+  <img alt="Node.js" src="https://img.shields.io/badge/node-%E2%89%A522.13-339933" />
   <img alt="Dependencies" src="https://img.shields.io/badge/runtime%20dependencies-0-brightgreen" />
   <a href="./LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue.svg" /></a>
 </p>
@@ -90,7 +90,7 @@ sequenceDiagram
 - 🔐 **No usable token in the browser.** A placeholder in cookie mode, or a short-lived HMAC-signed per-user token that only your server accepts.
 - 🪪 **Bring your own auth.** Sessions, Passport, Auth.js, JWTs: `authorize` gets the request and your framework's request object.
 - 🚦 **Default-deny allowlist.** Rule helpers are checked against the exact requests real GL JS makes for `streets-v12` and `standard`. They also accept globs, anchored regexes and principal-aware functions (e.g. "satellite only for paying users").
-- 🧽 **Thorough token scrubbing.** Every response body and header is checked for your token, in any compression format and across chunk boundaries:
+- 🧽 **Thorough token scrubbing.** Every response body and header is checked for your token, in every compression format Mapbox uses and across chunk boundaries:
   - Text responses (styles, TileJSON) have it replaced with the same number of bytes.
   - Compressed tiles pass through untouched while a decoded copy is scanned. If the token ever appeared in one, the response would be aborted before any of the token was released.
 - 🧾 **Billing-aware.** When `baseApiUrl` points at your server, GL JS silently skips its map-session (billing) call. mapbox-secure reports each session to Mapbox instead, and refuses tile requests that would be billed per request.
@@ -99,7 +99,7 @@ sequenceDiagram
   - Account APIs (`/tokens`, `/uploads`, …) are always blocked.
   - Path tricks (`..`, `%2e%2e`, `%2f`, percent-encoded letters) are refused or decoded before checks.
   - Requests from other sites, including sibling subdomains, are refused.
-  - `Range` requests are only allowed for raster-array tiles, so a token can't be reassembled from partial responses.
+  - `Range` is forwarded only for raster-array tiles (elsewhere it's ignored), and each range is scrubbed together with the bytes around it, so a token can't be pieced together from partial responses.
   - Cookies and `Authorization` never reach Mapbox.
   - Every forwarded response is marked `Cache-Control: private`, so a CDN can't serve authenticated map content to anyone.
 - 🛑 **Cancellation-aware.** GL JS abandons tiles constantly while you pan. The moment it does, the request to Mapbox is cancelled, at whatever stage it has reached. Over HTTP/2 that's a single stream reset, and the connection to Mapbox stays warm.
@@ -111,8 +111,9 @@ sequenceDiagram
 
 **Requirements:**
 
-- Node.js 22.12 or later on the server. The package is ESM; `require()` also works on those versions.
-- Mapbox GL JS 3.26 or later in the browser (tested with 3.36).
+- Node.js 22.13 or later on the server. The package is ESM, and `require()` works too.
+- Mapbox GL JS 3.26 or later in the browser (tested with 3.36), on any browser GL JS supports.
+- TypeScript 5.0 or later. A CommonJS project needs `"module": "nodenext"` (TypeScript 5.8+) or `"node20"` (5.9+), because `node16` can't load ES modules. For Jest, use its ESM mode (`node --experimental-vm-modules`), or Vitest.
 
 ### 1. Install
 
@@ -183,7 +184,7 @@ const tokens = createClientTokens({ secret: process.env.MAPBOX_SECURE_SIGNING_SE
 
 app.get('/api/mapbox-token', requireLogin, (request, response) => {
   // behind your existing auth
-  response.json(tokens.issue({ sub: request.user!.id })); // { token, expiresAt }; req.user from Passport
+  response.json(tokens.issue({ sub: request.user!.id })); // { token, expiresAt }; Passport: declare global { namespace Express { interface User { id: string } } }
 });
 
 app.use(
@@ -215,8 +216,9 @@ new mapboxgl.Map({
 
 How the tokens behave:
 
-- **Refresh:** they refresh automatically at 75% of their lifetime, as soon as a tab that slept near or past expiry becomes visible again, and with backoff when refresh fails. Timing is based on the token's own lifetime, so a wrong clock on the user's device doesn't matter.
-- **Transport:** they travel in a request header, not the URL. The exception is raster-array tiles, where GL JS replaces all request headers, so the token stays in the URL.
+- **Refresh:** they refresh automatically at 75% of their lifetime (for tokens shorter than two minutes, 30 seconds before expiry but never before half of it), and as soon as a tab that slept past that point becomes visible again. Timing is based on the token's own lifetime, so a wrong clock on the user's device doesn't matter.
+- **Outages:** if a refresh fails, map requests wait for the next token instead of going out with an expired one and leaving holes in the map. The client retries after 2 seconds, doubling up to 10, while a map is waiting or the current token is still valid. Every failure after the first goes to `onTokenError` (the first rejects `ready`).
+- **Transport:** they travel in a request header, not the URL. GL JS itself only ever holds the placeholder, so its own links (such as "Improve this map") can't leak them. The exception is raster-array tiles, where GL JS replaces all request headers, so the token goes in the URL.
 - **Validation:** they are HMAC-SHA256 signed, checked with constant-time comparison, and allow for clock skew. Pass `secret` an array to rotate keys.
 - **Claims:** add extra claims (`tokens.issue({ sub, plan: 'pro' })`) and use them in rules.
 
@@ -304,7 +306,7 @@ A function rule or `when` allows a request only if it returns `true` (or a promi
 
 ### Finding out what your map needs
 
-Use report mode: nothing is refused for being off the allowlist (authorization is still enforced), and every request that would have been refused is flagged:
+Use report mode: nothing is refused for being off the allowlist (authorization is still enforced), and every request that would have been refused is flagged with `allowlisted: false`, whether it completed, was cancelled or failed:
 
 ```ts
 createMapboxHandler({
@@ -312,7 +314,7 @@ createMapboxHandler({
   allow: [rules.styles('acme/clx1abc')],
   allowlistMode: 'report',
   onEvent: (event) => {
-    if (event.type === 'completed' && !event.allowlisted) console.warn('would deny', event.request.path);
+    if ('allowlisted' in event && event.allowlisted === false) console.warn('would deny', event.request?.path);
   },
 });
 ```
@@ -332,17 +334,19 @@ const secure = secureMapbox(mapboxgl, {
 });
 ```
 
-Call it once, before creating any map. It returns:
+Call it once, before creating any map. Pass GL JS's default export (`import mapboxgl from 'mapbox-gl'`, or the `mapboxgl` script-tag global) or its ES module (`import * as mapboxgl from 'mapbox-gl/esm'`). It returns:
 
-| Member             | Description                                                                                                                                                                                                                                                                                                                                                                         |
-| ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `baseUrl`          | The resolved endpoint URL, for example `https://app.example.com/mapbox`.                                                                                                                                                                                                                                                                                                            |
-| `transformRequest` | Pass it as the map's `transformRequest` option. It moves the token and GL JS's per-page `sku` out of URLs into headers, so the browser can cache tiles across page loads and token refreshes. It is required: it is also what reports each map session to Mapbox (see [Billing](#billing-and-map-sessions)). In token mode it waits for a fresh token if the tab slept past expiry. |
-| `ready`            | Resolves once the first token is available (immediately in cookie mode).                                                                                                                                                                                                                                                                                                            |
-| `refreshToken()`   | Fetches a new token now.                                                                                                                                                                                                                                                                                                                                                            |
-| `stop()`           | Stops background refreshes, e.g. on logout or unmount.                                                                                                                                                                                                                                                                                                                              |
+| Member             | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `baseUrl`          | The resolved endpoint URL, for example `https://app.example.com/mapbox`.                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `transformRequest` | Pass it as the map's `transformRequest` option. It moves the token and GL JS's per-page `sku` out of URLs into headers, so the browser can cache tiles across page loads and token refreshes. It is required: it is also what reports each map session to Mapbox (see [Billing](#billing-and-map-sessions)). It adds the token header only to requests for the endpoint itself. In token mode, a request waits for a fresh token rather than going out with an expired one. |
+| `ready`            | Resolves once the first token is available (immediately in cookie mode).                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `refreshToken()`   | Fetches a new token now.                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `stop()`           | Stops refreshing and forgets the per-user token, e.g. on logout or unmount. It can't be restarted: call `secureMapbox` again.                                                                                                                                                                                                                                                                                                                                               |
 
 Call `secureMapbox` in the browser only. During server rendering (Next.js, Remix) there is no page URL, so it throws "must run in the browser". Call it inside `useEffect`, or in a module that only loads on the client.
+
+In cookie mode `ready` resolves at once, and a signed-out user's map requests get `401`. To show a sign-in prompt, listen for it: `map.on('error', (event) => { if ((event.error as { status?: number }).status === 401) showSignIn(); })`.
 
 ### Calling Mapbox APIs from the browser
 
@@ -356,6 +360,8 @@ const results = await fetch(url, { headers }).then((response) => response.json()
 ```
 
 Plugins built on `@mapbox/mapbox-sdk`, such as `@mapbox/mapbox-gl-geocoder`, take an `origin` option: `new MapboxGeocoder({ accessToken: mapboxgl.accessToken!, origin: secure.baseUrl, mapboxgl: mapboxgl as unknown as typeof import('mapbox-gl') })`. Use them in cookie mode only. Geocoding v5 puts the query in the path, so queries containing `/` are refused (`400 invalid-path`). In per-user token mode, or if users may type `/`, use the v6 `fetch` pattern above.
+
+For custom sources, use `mapbox://` URLs (`url: 'mapbox://mapbox.satellite'`, or `tiles: ['mapbox://tiles/acme.roads/{z}/{x}/{y}.vector.pbf']`) rather than `${secure.baseUrl}/v4/…` templates. GL JS adds its billing `sku` only to `mapbox://` URLs, and tiles without one are refused (`403 missing-sku`).
 
 For Static Images, point `<img src>` at `${secure.baseUrl}/styles/v1/{owner}/{style}/static/…` and allow it with a custom rule such as `'/styles/v1/mapbox/streets-v12/static/**'`. No helper covers it, and Mapbox bills it per request. In per-user token mode an `<img>` can't send the token header, so fetch the image with the headers from `secure.transformRequest(url)` and show it with `URL.createObjectURL(await response.blob())`.
 
@@ -421,15 +427,15 @@ react-map-gl turns any of those into a per-map token that overrides the one `sec
 
 `createMapboxHandler()` returns three equivalent handlers:
 
-| Handler                                          | For                                                                |
-| ------------------------------------------------ | ------------------------------------------------------------------ |
-| `middleware(request, response, next?)`           | Express, Connect, NestJS, plain `node:http` or `node:http2`        |
-| `handleNode(request, response, { context, ip })` | Frameworks that expose raw Node objects (Fastify, Koa)             |
-| `handleRequest(request, { context, ip })`        | Web-standard `Request` → `Response` (Next.js route handlers, Hono) |
+| Handler                                                        | For                                                                         |
+| -------------------------------------------------------------- | --------------------------------------------------------------------------- |
+| `middleware(request, response, next?)`                         | Express, Connect (and Vite's dev server), plain `node:http` or `node:http2` |
+| `handleNode(request, response, { context, ip, uncompressed })` | Frameworks that expose raw Node objects (Fastify, Koa, NestJS)              |
+| `handleRequest(request, { context, ip, uncompressed })`        | Web-standard `Request` → `Response` (Next.js route handlers, Hono)          |
 
-`context` becomes `request.context` in your hooks. It defaults to the Node request or web `Request`. In the recipes below, `mapbox` is your `createMapboxHandler({ … })` result, and `request.context` is that framework's request (for example Hono's `Context` or Koa's `ctx`).
+`context` becomes `request.context` in your hooks. It defaults to the Node request or web `Request`. In the recipes below, `mapbox` is your `createMapboxHandler({ … })` result, and `request.context` is that framework's request (for example Hono's `Context` or Koa's `ctx`). Pass `uncompressed: true` as well where the host strips `Content-Encoding` from responses, as Next.js route handlers do.
 
-- **Mount path.** The handler answers only under `basePath` (default `/mapbox`), and the client's `baseUrl` must point at the same path. Express's `app.use('/mapbox', …)` works as is. Anywhere else, set both, for example `basePath: '/api/mapbox'` and `baseUrl: '/api/mapbox'`. On a mismatch, Express passes the request on to your other routes (usually ending in Express's own `Cannot GET` 404); the other handlers answer with a 404 that names the expected path.
+- **Mount path.** The handler answers only under `basePath` (default `/mapbox`), and the client's `baseUrl` must point at the same path. Mounting with Express's or Connect's `app.use('/mapbox', …)` (or Fastify's `@fastify/middie`) works as is. Anywhere else, set both, for example `basePath: '/api/mapbox'` and `baseUrl: '/api/mapbox'`; under `koa-mount`, which hides its prefix, set `basePath: '/'`. On a mismatch, `middleware` passes the request on to your other routes (in Express, usually ending in its own `Cannot GET` 404); the other handlers answer with a 404 that names the expected path.
 - **Keep `authorize` cheap.** It runs on every tile, so use a session lookup you already have. With express-session, avoid `rolling`/`resave` writes on every request.
 
 <details open>
@@ -465,6 +471,10 @@ fastify.route({
   method: ['GET', 'HEAD'],
   url: '/mapbox/*',
   handler: (request, reply) => {
+    // reply.hijack() skips headers set with reply.header(), e.g. by @fastify/cors, so copy them first
+    Object.entries(reply.getHeaders()).forEach(([name, value]) => {
+      if (value !== undefined) reply.raw.setHeader(name, value);
+    });
     reply.hijack();
     return mapbox.handleNode(request.raw, reply.raw, { context: request, ip: request.ip });
   },
@@ -478,20 +488,27 @@ fastify.route({
 
 ```ts
 // app/mapbox/[...path]/route.ts
-import { createMapboxHandler, rules } from 'mapbox-secure';
+import { createMapboxHandler, type MapboxHandler, rules } from 'mapbox-secure';
 import { auth } from '@/auth'; // your auth, e.g. Auth.js
 
 export const runtime = 'nodejs';
 
-const mapbox = createMapboxHandler({
-  accessToken: process.env.MAPBOX_ACCESS_TOKEN!, // not NEXT_PUBLIC_
-  authorize: async () => (await auth())?.user ?? false,
-  allow: [rules.mapRendering()],
-});
+let mapbox: MapboxHandler | undefined; // created on the first request, so `next build` doesn't need the token
 
-export const GET = (request: Request) => mapbox.handleRequest(request);
-export const HEAD = GET;
+const handle = (request: Request) => {
+  mapbox ??= createMapboxHandler({
+    accessToken: process.env.MAPBOX_ACCESS_TOKEN!, // not NEXT_PUBLIC_
+    authorize: async () => (await auth())?.user ?? false,
+    allow: [rules.mapRendering()],
+  });
+  return mapbox.handleRequest(request, { uncompressed: true }); // Next.js drops Content-Encoding from route handlers
+};
+
+export const GET = handle;
+export const HEAD = handle;
 ```
+
+Next.js compresses JSON responses itself but not vector tiles, so tiles are sent uncompressed (roughly twice the size).
 
 Mapbox GL JS needs `window`, so create the map in a client component (`'use client'`, inside `useEffect`).
 
@@ -501,7 +518,11 @@ Mapbox GL JS needs `window`, so create the map in a client component (`'use clie
 <summary><strong>Hono</strong> (on Node)</summary>
 
 ```ts
-app.on(['GET', 'HEAD'], '/mapbox/*', (context) => mapbox.handleRequest(context.req.raw, { context }));
+import { getConnInfo } from '@hono/node-server/conninfo';
+
+app.on(['GET', 'HEAD'], '/mapbox/*', (context) =>
+  mapbox.handleRequest(context.req.raw, { context, ip: getConnInfo(context).remote.address }),
+);
 ```
 
 </details>
@@ -520,13 +541,25 @@ app.use(async (context, next) => {
 </details>
 
 <details>
-<summary><strong>NestJS</strong> (Express adapter)</summary>
+<summary><strong>NestJS</strong></summary>
+
+A controller runs after your Nest middleware and guards, so `authorize` sees the signed-in user:
 
 ```ts
-// main.ts
-const app = await NestFactory.create(AppModule);
-app.use('/mapbox', mapbox.middleware);
+import { Controller, Get, Req, Res, UseGuards } from '@nestjs/common';
+import type { Request, Response } from 'express';
+
+@Controller('mapbox')
+@UseGuards(AuthenticatedGuard) // your guard
+export class MapboxController {
+  @Get('*path') // GET also answers HEAD
+  serve(@Req() request: Request, @Res() response: Response) {
+    return mapbox.handleNode(request, response);
+  }
+}
 ```
+
+With a global prefix (`app.setGlobalPrefix('api')`), set `basePath: '/api/mapbox'` and the client's `baseUrl` to match. With the Fastify adapter, pass `request.raw` and `response.raw`.
 
 </details>
 
@@ -564,10 +597,17 @@ Each cancellation emits a `cancelled` event that records the stage (`authorizing
 
 Upstream traffic uses pooled HTTP/2 connections, which avoid a fresh TLS handshake after every cancelled tile:
 
-- **Pooling:** a new connection opens only when the existing ones reach the server's concurrent-stream limit (at most 128 per connection), and idle connections close after 60 seconds. Each connection is retired gracefully after 500 cancellations, before servers' rapid-reset protection would drop it, so the requests still running on it finish normally.
+- **Pooling:** a new connection opens only when the existing ones reach the server's concurrent-stream limit (at most 128 per connection). New connections assume the limit the server last announced, so a burst is spread over enough connections at once. Idle connections close after 60 seconds. Each connection is retired gracefully after 500 cancellations, before servers' rapid-reset protection would drop it, so the requests still running on it finish normally. A retired connection, or one the server sent GOAWAY on, is closed as soon as its last request ends, even if the server never closes its side. A connection still opening when its last request ends is closed if no new request takes it over within a second (or the health-check interval, if shorter).
 - **Flow control:** each stream gets a 1 MB window and each connection 32 MB. HTTP/2's 64 KB defaults make large 3D tiles load many times slower. A slow browser holds at most one window of its response in memory, and never holds up other requests on the connection.
 - **Health checks:** the health-check interval is a quarter of `timeoutMs`, at most 5 seconds (3.75 seconds by default). A connection is pinged, at most once per interval, while a request on it waits for Mapbox to answer, and when a request gives up before Mapbox answers. A connection that doesn't answer within the same interval after the ping is sent, and receives nothing else meanwhile, is dropped, and the requests waiting on it are retried on another connection.
-- **Fallback:** if Mapbox's server doesn't offer HTTP/2, that origin uses HTTP/1.1 for five minutes, over keep-alive connections; there, cancelling closes the socket. If an HTTP/2 handshake doesn't finish within one health-check interval after the connection opens, or the server's first SETTINGS frame allows no concurrent streams, the origin uses HTTP/1.1 for a minute. (If the server later lowers the limit to zero, that connection is just closed gracefully.) Neither switch happens while another HTTP/2 connection to that origin is working. A connection that can't be established at all within `timeoutMs` is dropped, and the next request tries a fresh one. If a new HTTP/2 connection fails for any other reason, only the affected requests fall back to HTTP/1.1. A request whose stream fails on a working connection before Mapbox answers is retried once over HTTP/2 (straight over HTTP/1.1 if the origin has switched meanwhile) and, if that also fails, once over HTTP/1.1. Set `http2: false` to always use HTTP/1.1.
+- **Fallback:** if HTTP/2 isn't available or a connection fails, requests fall back to HTTP/1.1 automatically, and failed streams are retried on another connection. Set `http2: false` to always use HTTP/1.1.
+
+<details>
+<summary>Fallback details</summary>
+
+If Mapbox's server doesn't offer HTTP/2, that origin uses HTTP/1.1 for five minutes, over keep-alive connections; there, cancelling closes the socket. If an HTTP/2 handshake doesn't finish within one health-check interval after the connection opens, or the server's first SETTINGS frame allows no concurrent streams, the origin uses HTTP/1.1 for a minute. (If the server later lowers the limit to zero, that connection is just closed gracefully.) Neither switch happens while another HTTP/2 connection to that origin is working. A connection that can't be established at all within `timeoutMs` is dropped, and the next request tries a fresh one. If a new HTTP/2 connection fails for any other reason, only the affected requests fall back to HTTP/1.1. A request whose stream fails on a working connection before Mapbox answers is retried once over HTTP/2 on another connection (straight over HTTP/1.1 if the origin has switched meanwhile) and, if that also fails, once over HTTP/1.1. Streams the server refuses (`REFUSED_STREAM`, which means it never processed them) are retried on other connections up to three more times first.
+
+</details>
 
 The real-browser tests pan GL JS rapidly while tiles are in flight, and check that every tile cancelled before Mapbox answered was aborted upstream. Against the live Mapbox API, a rapid pan across seven cities cancelled 70 tiles with zero errors.
 
@@ -577,7 +617,8 @@ Mapbox bills GL JS by **map load**. A map load covers unlimited tiles for up to 
 
 mapbox-secure restores that call, without keeping any state on the server:
 
-- **Session reporting:** the browser helper calls `/map-sessions/v1` on your endpoint once for each new `sku`, which is once per map, as GL JS does itself against Mapbox. Your server forwards it with your real token. Mapbox accepts these reports with HTTP 200 (verified against the live API).
+- **Session reporting:** the browser helper calls `/map-sessions/v1` on your endpoint once for each new `sku`, which is once per map. Your server forwards it with your real token. Mapbox accepts these reports with HTTP 200 (verified against the live API).
+- **Timing:** the report goes out with the map's first tile request. GL JS itself reports a little later, once the map has finished its first full render, so a map removed within a fraction of a second of loading tiles is counted here but not by GL JS.
 - **Counting:** each report appears as a `completed` event with `rule: 'map-sessions'`, so you can count map loads per user.
 - **`requireSku`** (default on): refuses tile requests that lack a `sku`, because those would be billed per request.
 
@@ -587,19 +628,19 @@ Watch your [Statistics page](https://console.mapbox.com/account/statistics/) aft
 
 ## Security model
 
-| Threat                                                      | Mitigation                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| ----------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Token copied from page source or DevTools                   | The browser only ever has a placeholder, or a short-lived token that only your server accepts. Rotate the token you used before adopting this.                                                                                                                                                                                                                                                                                                                                                                                |
-| Anonymous use of your quota                                 | `authorize` is required, and anything falsy gets `401` before Mapbox is contacted. If it throws, the request fails closed with `500`.                                                                                                                                                                                                                                                                                                                                                                                         |
-| Using your token for other APIs                             | Default-deny allowlist. Account APIs (`/tokens`, `/uploads`, `/datasets`, `/tilesets`, `/analytics`, `/scopes`, `/statistics`, `/billing`, `/account(s)`, account listings) are blocked even under a catch-all rule. Only `GET`/`HEAD` are forwarded.                                                                                                                                                                                                                                                                         |
-| Mapbox echoing your token                                   | Text responses are redacted as they stream, in any compression format and across chunk boundaries. Every long segment of the token is replaced with the same number of bytes, so `.`, `%2E` or `\u002e` separators make no difference. Compressed binary tiles pass through untouched while a decoded copy is scanned; if the token appears, or the decoded body ends in the start of it, the response is aborted before any of it is released. Allowlisted response headers are redacted too.                                |
-| Your users' credentials reaching Mapbox                     | Only an exact allowlist of request headers is forwarded: `accept`, `accept-language`, `if-none-match`, `if-modified-since` and `user-agent`, plus `range`/`if-range` for raster-array tiles, `accept-encoding`, and `referer` if you configure one. Cookies, `Authorization`, `Proxy-Authorization`, CSRF headers, `Origin`, `Referer` and `X-Forwarded-*` are dropped.                                                                                                                                                       |
-| A CDN serving authenticated content to anyone               | Forwarded responses are always `Cache-Control: private`. `Set-Cookie`, CORS and CDN headers from Mapbox are dropped. Every forwarded response also carries `Content-Security-Policy: sandbox; default-src 'none'` and `nosniff`, so nothing from Mapbox can run script on your origin, even if opened as a page.                                                                                                                                                                                                              |
-| Path tricks (`..`, `%2e%2e`, `%2f`, `\`, `//`, `/%74okens`) | Percent-encoded letters and digits are decoded first, so `/%74okens` is `/tokens`. Anything ambiguous, including a repeated query parameter, is refused with `400`. The path and query that are checked are exactly what is forwarded.                                                                                                                                                                                                                                                                                        |
-| Other sites making your users' browsers load maps           | Requests whose `Sec-Fetch-Site` isn't `same-origin` (or `none`) are refused by default, including sibling subdomains. See `allowedFetchSites`.                                                                                                                                                                                                                                                                                                                                                                                |
-| Signed-in users running up your bill                        | Every request needs `authorize`, tiles need GL JS's `sku`, and every request is attributable to a user through `onEvent`. Add your framework's rate limiter in front if you need hard caps (see [Scaling and rate limiting](#scaling-and-rate-limiting)).                                                                                                                                                                                                                                                                     |
-| Upstream misbehaviour                                       | Redirects, unknown encodings and unexpected partial responses are refused (`502`). A body cut short ends with an error instead of looking complete whenever that can be detected: from its `Content-Length`, its compression, or the connection failing. Compressed bodies that fail to decode end with an error, as do compressed tiles that produce no output for over 1 MB. Timeouts give `504`, silent connections are detected with a ping and replaced, and if the browser disconnects the upstream request is aborted. |
-| Crashes                                                     | Throwing or rejecting `authorize` or rule functions become `500` responses and `error` events; errors from `onEvent` are ignored. Malformed requests get `400`, and a corrupt upstream body ends only that response. None of them take the process down.                                                                                                                                                                                                                                                                      |
+| Threat                                                      | Mitigation                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| ----------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Token copied from page source or DevTools                   | The browser only ever has a placeholder, or a short-lived token that only your server accepts. Rotate the token you used before adopting this.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| Anonymous use of your quota                                 | `authorize` is required, and anything falsy gets `401` before Mapbox is contacted. If it throws, the request fails closed with `500`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| Using your token for other APIs                             | Default-deny allowlist. Account APIs (`/tokens`, `/uploads`, `/datasets`, `/tilesets`, `/analytics`, `/scopes`, `/statistics`, `/billing`, `/account(s)`, account listings) are blocked even under a catch-all rule. Only `GET`/`HEAD` are forwarded.                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| Mapbox echoing your token                                   | Text responses are redacted as they stream, in every compression format Mapbox uses and across chunk boundaries. Every long segment of the token is replaced with the same number of bytes, so `.`, `%2E` or `\u002e` separators make no difference. Compressed binary tiles pass through untouched while a decoded copy is scanned; if the token appears, or the decoded body ends in the start of it, the response is aborted before any of it is released. Allowlisted response headers, partial (`Range`) responses and the errors in `onEvent` are scrubbed too. This guards against Mapbox echoing the token, not against a malicious upstream, which receives your token anyway. |
+| Your users' credentials reaching Mapbox                     | Only an exact allowlist of request headers is forwarded: `accept`, `accept-language`, `if-none-match`, `if-modified-since` and `user-agent`, plus `range`/`if-range` for raster-array tiles, `accept-encoding`, and `referer` if you configure one. Cookies, `Authorization`, `Proxy-Authorization`, CSRF headers, `Origin`, `Referer` and `X-Forwarded-*` are dropped.                                                                                                                                                                                                                                                                                                                 |
+| A CDN serving authenticated content to anyone               | Forwarded responses are always `Cache-Control: private`. `Set-Cookie`, CORS and CDN headers from Mapbox are dropped. Every forwarded response also carries `Content-Security-Policy: sandbox; default-src 'none'` and `nosniff`, so nothing from Mapbox can run script on your origin, even if opened as a page.                                                                                                                                                                                                                                                                                                                                                                        |
+| Path tricks (`..`, `%2e%2e`, `%2f`, `\`, `//`, `/%74okens`) | Percent-encoded letters and digits are decoded first, so `/%74okens` is `/tokens`. Anything ambiguous, including a repeated query parameter, is refused with `400`. The path and query that are checked are exactly what is forwarded.                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| Other sites making your users' browsers load maps           | Requests whose `Sec-Fetch-Site` isn't `same-origin` (or `none`) are refused by default, including sibling subdomains. See `allowedFetchSites`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| Signed-in users running up your bill                        | Every request needs `authorize`, tiles need GL JS's `sku`, and every request is attributable to a user through `onEvent`. Add your framework's rate limiter in front if you need hard caps (see [Scaling and rate limiting](#scaling-and-rate-limiting)).                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| Upstream misbehaviour                                       | Redirects, unknown encodings, unexpected partial responses and statuses outside 200–599 are refused (`502`). A body cut short ends with an error instead of looking complete whenever that can be detected: from its `Content-Length`, its compression, an HTTP/2 stream reset with an error code, or the connection failing. Errors before the first byte become a clean `502` or `504`. Compressed bodies that fail to decode end with an error, as do compressed tiles that produce no output for over 1 MB. Timeouts give `504`, silent connections are detected with a ping and replaced, and if the browser disconnects the upstream request is aborted.                          |
+| Crashes                                                     | Throwing or rejecting `authorize` or rule functions become `500` responses and `error` events; errors from `onEvent` are ignored. Malformed requests get `400`, and a corrupt upstream body ends only that response. None of them take the process down.                                                                                                                                                                                                                                                                                                                                                                                                                                |
 
 Not in scope: a signed-in user can still use your map within the limits you set; that's your product working as intended. Responses may be cached in the user's own browser (Mapbox's `max-age`, capped at 30 days), so map data a user already loaded stays viewable on that device after sign-out. Per-user tokens are bearer tokens until they expire, so keep the TTL short. Query parameters other than `access_token` and `sku` are forwarded unchanged (Mapbox APIs need them), so don't put your app's own credentials in map URLs.
 
@@ -619,10 +660,10 @@ createMapboxHandler({
       case 'denied': // { request, reason, status }
         logger.warn({ reason: event.reason, path: event.request.path }, 'mapbox request denied');
         break;
-      case 'error': // { request, error, status }: status is Mapbox's (e.g. 200) if streaming had begun
+      case 'error': // { request, error, status, rule?, allowlisted? }: status is Mapbox's (e.g. 200) if streaming had begun
         logger.error({ err: event.error, path: event.request?.path }, 'mapbox-secure error');
         break;
-      case 'cancelled': // { request, stage, bytes, durationMs }: the browser gave up on this request
+      case 'cancelled': // { request, stage, bytes, durationMs, rule?, allowlisted? }: the browser gave up on this request
         metrics.increment('mapbox.cancelled', { stage: event.stage });
         break;
     }
@@ -631,6 +672,8 @@ createMapboxHandler({
 ```
 
 Deny reasons: `method-not-allowed`, `cross-site`, `invalid-path`, `blocked-path`, `unauthenticated`, `not-allowlisted`, `missing-sku`.
+
+`cancelled` and `error` events carry `rule` and `allowlisted` once the allowlist has been checked. A `cancelled` event's `bytes` counts what was written to the response; some of it may still have been in transit when the browser went away. Errors are scrubbed of your token before they reach `onEvent`.
 
 When a compressed tile from Mapbox is aborted because it looked unsafe, the `error` event's `error` is a `TokenInBodyError`, `TrailingDataError` or `UnproductiveBodyError`, all exported, so you can alert on them with `instanceof`.
 
@@ -648,7 +691,7 @@ app.use(
   rateLimit({
     windowMs: 60_000,
     limit: 3000,
-    keyGenerator: (request) => request.user?.id ?? ipKeyGenerator(request.ip ?? ''), // req.user from Passport
+    keyGenerator: (request) => request.user?.id ?? ipKeyGenerator(request.ip ?? ''), // req.user from Passport (augment Express.User with id)
   }),
   mapbox.middleware,
 );
@@ -707,7 +750,7 @@ Returns `{ issue(claims, { ttlSeconds? }), verify(token) }`. `issue` returns `{ 
 | -------------------- | -------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
 | `baseUrl`            | `'/mapbox'`                | Where the handler is mounted: a path on this origin, or an absolute URL (required outside the browser).                      |
 | `getToken`           | none                       | `() => Promise<string \| { token, expiresAt? }>`. Enables per-user token mode. `expiresAt` defaults to the token's `exp`.    |
-| `onTokenError`       | none                       | Called when a background refresh fails (it keeps retrying).                                                                  |
+| `onTokenError`       | none                       | Called whenever fetching a token fails, after the first attempt (which rejects `ready`).                                     |
 | `staticAssetsOrigin` | `'https://api.mapbox.com'` | Where GL JS's public WebAssembly decoders load from. `false` keeps them on your origin (serve them with `mapboxGlAssets()`). |
 
 ### `mapboxGlAssets(options)`
@@ -722,7 +765,7 @@ Returns `{ issue(claims, { ttlSeconds? }), verify(token) }`. `issue` returns `{ 
 Point your coding agent at this section. The steps are in order, and each ends with something you can check.
 
 1. **Find the app's server-side notion of "signed in".** It might be a session (`req.session.user`), Passport (`req.user`), a JWT verified by middleware, Auth.js `auth()`, or similar. `authorize` must return a truthy value **only** for signed-in users. Never `() => true` in production.
-2. **Create the handler on the server** with `accessToken` from a server-only environment variable such as `MAPBOX_ACCESS_TOKEN`, never one prefixed `NEXT_PUBLIC_`, `VITE_` or `REACT_APP_`. Mount it on the **same origin** as the app at `/mapbox`, or set `basePath` and the client's `baseUrl` to the same path. Mount it after the middleware that loads the signed-in user, and before any SPA catch-all or 404 route. Don't add CORS unless the map page is on [another origin](#serving-maps-to-another-origin).
+2. **Create the handler on the server** with `accessToken` from a server-only environment variable such as `MAPBOX_ACCESS_TOKEN`, never one prefixed `NEXT_PUBLIC_`, `VITE_` or `REACT_APP_`. Mount it on the **same origin** as the app at `/mapbox`, or set `basePath` and the client's `baseUrl` to the same path. Mount it after the middleware that loads the signed-in user, and before any SPA catch-all or 404 route. Don't add CORS unless the map page is on [another origin](#serving-maps-to-another-origin). Use your framework's handler from [Framework recipes](#framework-recipes): Next.js needs the lazily created handler and `{ uncompressed: true }`, Fastify copies its headers before `hijack()`, and NestJS uses a guarded controller.
 3. **Pick the mode.** If the browser sends a session cookie to the app's own origin, use cookie mode. If the app authenticates API calls with an `Authorization` header, use [per-user token mode](#per-user-token-mode) and add an authenticated `GET /api/mapbox-token` endpoint.
 4. **Wire the client.** Call `secureMapbox(mapboxgl, …)` once, before any `new mapboxgl.Map(...)`, and pass `transformRequest: secure.transformRequest` to every map. Remove every `mapboxgl.accessToken = …`, every map `accessToken` option, and every react-map-gl `mapboxAccessToken` prop. Also find other Mapbox clients (geocoder, search or directions plugins, Static Images URLs, any `api.mapbox.com` URL with `access_token=`) and route them through the endpoint as shown in [Calling Mapbox APIs from the browser](#calling-mapbox-apis-from-the-browser).
 5. **Set the allowlist.** Start with `rules.mapRendering()`. To narrow it, run with `allowlistMode: 'report'`, use the app, log `completed` events where `allowlisted === false`, then write `rules.styles(…)`, `rules.tilesets(…)`, `rules.fonts(…)` and `rules.models(…)` (see [narrow allowlists](#narrow-allowlists-for-common-styles)). Add API helpers only if the app geocodes or routes. Then remove `allowlistMode: 'report'`, which forwards everything except the blocked account APIs.
@@ -749,12 +792,16 @@ Point your coding agent at this section. The steps are in order, and each ends w
 | `401`/`403` in a `completed` event                                                                                                                    | Mapbox refused your token. Check its scopes, and set `referer` if it has URL restrictions.                                                                                                                                                                                                                                                               |
 | `429`                                                                                                                                                 | Your own rate limiter (mapbox-secure has none) or Mapbox's account limits. Check the `completed` event's status to tell them apart.                                                                                                                                                                                                                      |
 | `An API access token is required to use Mapbox GL`                                                                                                    | A map was created before `secureMapbox()` ran.                                                                                                                                                                                                                                                                                                           |
+| `could not configure Mapbox GL JS`                                                                                                                    | `secureMapbox` was given something other than GL JS. Pass `mapbox-gl`'s default export or the `mapbox-gl/esm` module.                                                                                                                                                                                                                                    |
+| Next.js: maps fail with JSON parse errors or garbled tiles                                                                                            | Next.js drops `Content-Encoding` from route handlers. Pass `{ uncompressed: true }` to `handleRequest` (see the [Next.js recipe](#framework-recipes)).                                                                                                                                                                                                   |
+| Next.js: `next build` fails with "`accessToken` … is required"                                                                                        | The handler is created when the route module loads. Create it on the first request, as the [Next.js recipe](#framework-recipes) does.                                                                                                                                                                                                                    |
+| `mapbox-secure: this is the server entry`, or a build error that `mapbox-secure` (`dist/browser.js`) has no such export                               | Browser code imported `mapbox-secure`. Import `secureMapbox` (and `TOKEN_HEADER`, `SKU_HEADER`, `PLACEHOLDER_TOKEN`) from `mapbox-secure/client` instead.                                                                                                                                                                                                |
 | Token refresh has no effect on a map                                                                                                                  | That map was given its own token (the `accessToken` option, or react-map-gl's `mapboxAccessToken`/environment variables). Remove it.                                                                                                                                                                                                                     |
 | Arabic or Hebrew labels missing                                                                                                                       | Mount `mapboxGlAssets()` (see [Right-to-left labels](#right-to-left-labels)).                                                                                                                                                                                                                                                                            |
 | `secureMapbox() must run in the browser`                                                                                                              | It was called during server rendering. Call it inside `useEffect` or a client-only module.                                                                                                                                                                                                                                                               |
 | `400` with reason `invalid-path`                                                                                                                      | An encoded `/` or `\`, `..`, or a repeated query parameter (for example, your own `transformRequest` adding one twice).                                                                                                                                                                                                                                  |
 | `502` / `504`                                                                                                                                         | Mapbox was unreachable, redirected, or slow. The `error` event has the details.                                                                                                                                                                                                                                                                          |
-| `error` event "access token appeared in a binary response", "Data after the end of the compressed body" or "Compressed data stopped producing output" | Mapbox sent a tile containing your token, or compressed data that decodes to nothing. The response was aborted, so nothing leaked.                                                                                                                                                                                                                       |
+| `error` event "access token appeared in a binary response", "Data after the end of the compressed body" or "Compressed data stopped producing output" | Mapbox sent a tile containing your token, data after the end of a compressed body, or compressed data that decodes to nothing. The response was aborted, so nothing leaked.                                                                                                                                                                              |
 | `Content-Security-Policy` errors                                                                                                                      | Map traffic to your endpoint is covered by `connect-src 'self'`. GL JS also needs `worker-src blob:`, `child-src blob:` and `img-src data: blob:`, plus `https://api.mapbox.com` in `connect-src` for its decoders (or use `staticAssetsOrigin: false` with your own copies).                                                                            |
 
 ## Development

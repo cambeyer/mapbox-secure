@@ -3,7 +3,13 @@ import { after, before, describe, it } from 'node:test';
 import zlib from 'node:zlib';
 import express from 'express';
 import type { Browser } from 'playwright-core';
-import { createClientTokens, createMapboxHandler, type MapboxEvent, rules } from '../../src/index.ts';
+import {
+  createClientTokens,
+  createMapboxHandler,
+  type MapboxEvent,
+  PLACEHOLDER_TOKEN,
+  rules,
+} from '../../src/index.ts';
 import { launchChrome, mapPage, openMap, panRapidly, serveAssets } from '../browser.ts';
 import { type MockMapbox, REAL_TOKEN, type Server, startMockMapbox, startServer, until } from '../helpers.ts';
 
@@ -175,7 +181,11 @@ describe('Mapbox GL JS through mapbox-secure in a real browser', { timeout: 120_
     assert.deepEqual(errors, []);
     const served = requests.filter((outgoing) => outgoing.url.startsWith(`${appUrl()}/mapbox/`));
     assert.ok(served.length >= 4);
-    assert.ok(served.every((outgoing) => outgoing.headers['x-mapbox-secure-token'] === state?.accessToken));
+    assert.equal(state?.accessToken, PLACEHOLDER_TOKEN, 'GL JS itself never holds the per-user token');
+    const sent = [...new Set(served.map((outgoing) => outgoing.headers['x-mapbox-secure-token']))];
+    assert.equal(sent.length, 1, 'every request carries the same per-user token');
+    assert.match(sent[0] ?? '', /^pk\.[\w-]+\.[\w-]+$/);
+    assert.notEqual(sent[0], PLACEHOLDER_TOKEN);
     assert.ok(context.events.every((event) => event.type !== 'completed' || event.request.principal.via === 'token'));
     assert.deepEqual(leaks, []);
     await page.context().close();

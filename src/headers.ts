@@ -1,7 +1,6 @@
 import type { IncomingHttpHeaders } from 'node:http';
 
 const forwardedRequestHeaders = ['accept', 'accept-language', 'if-none-match', 'if-modified-since', 'user-agent'];
-const rangeRequestHeaders = ['range', 'if-range'];
 const forwardedResponseHeaders = [
   'content-type',
   'etag',
@@ -30,14 +29,15 @@ export const acceptsEncoding = (header: string | null, encoding: string): boolea
 export const upstreamHeaders = (
   incoming: Headers,
   referer: string | undefined,
-  allowRange: boolean,
+  range: string | undefined,
 ): Record<string, string> => {
   const encodings = decodableEncodings.filter((encoding) => acceptsEncoding(incoming.get('accept-encoding'), encoding));
   return Object.fromEntries([
-    ...[...forwardedRequestHeaders, ...(allowRange ? rangeRequestHeaders : [])].flatMap((name) => {
+    ...[...forwardedRequestHeaders, ...(range === undefined ? [] : ['if-range'])].flatMap((name) => {
       const value = incoming.get(name);
       return value === null ? [] : [[name, value]];
     }),
+    ...(range === undefined ? [] : [['range', range]]),
     ['accept-encoding', encodings.length ? encodings.join(', ') : 'identity'],
     ...(referer ? [['referer', referer]] : []),
   ]);

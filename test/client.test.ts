@@ -6,6 +6,7 @@ import {
   PLACEHOLDER_TOKEN,
   type SecureMapbox,
 } from '../src/client/index.ts';
+import { sequence } from './helpers.ts';
 
 const created: SecureMapbox[] = [];
 const secureMapbox = (...options: Parameters<typeof createSecureMapbox>) => {
@@ -114,6 +115,56 @@ describe('secureMapbox in cookie mode', () => {
   });
 });
 
+describe('secureMapbox with other GL JS builds and older browsers', () => {
+  it('works in browsers without URL.parse (Safari 17, Chrome and Firefox before 126)', (context) => {
+    const parse = Object.getOwnPropertyDescriptor(URL, 'parse');
+    Reflect.deleteProperty(URL, 'parse');
+    context.after(() => {
+      if (parse) Object.defineProperty(URL, 'parse', parse);
+    });
+    const secure = secureMapbox(fakeMapboxgl().mapboxgl, { baseUrl: base });
+    assert.deepEqual(secure.transformRequest(`${base}/styles/v1/mapbox/streets-v12`), {
+      url: `${base}/styles/v1/mapbox/streets-v12`,
+      headers: {},
+    });
+  });
+
+  it('configures the mapbox-gl/esm module through its setters', () => {
+    const calls: string[] = [];
+    const draco = { url: 'https://app.example.com/mapbox-gl-js/draco.wasm' };
+    secureMapbox(
+      {
+        setAccessToken: (token: string) => calls.push(token === PLACEHOLDER_TOKEN ? 'placeholder token' : token),
+        setBaseApiUrl: (url: string) => calls.push(url),
+        getDracoUrl: () => draco.url,
+        setDracoUrl: (url: string) => {
+          draco.url = url;
+        },
+      },
+      { baseUrl: base },
+    );
+    assert.deepEqual(calls, [base, 'placeholder token']);
+    assert.equal(draco.url, 'https://api.mapbox.com/mapbox-gl-js/draco.wasm');
+  });
+
+  it("unwraps a module's default export, and refuses an object it cannot configure", () => {
+    const { mapboxgl, config } = fakeMapboxgl();
+    secureMapbox({ default: mapboxgl }, { baseUrl: base });
+    assert.deepEqual([config.apiUrl, config.accessToken], [base, PLACEHOLDER_TOKEN]);
+    const inert = {
+      get accessToken() {
+        return null;
+      },
+      set accessToken(_value) {},
+      get baseApiUrl() {
+        return 'https://api.mapbox.com';
+      },
+      set baseApiUrl(_value) {},
+    };
+    assert.throws(() => secureMapbox(inert, { baseUrl: base }), /could not configure Mapbox GL JS/);
+  });
+});
+
 describe('secureMapbox edge cases', () => {
   it('leaves raster-array URLs intact, because GL JS replaces their headers with a Range header', () => {
     const secure = secureMapbox(fakeMapboxgl().mapboxgl, { baseUrl: base });
@@ -125,24 +176,69 @@ describe('secureMapbox edge cases', () => {
     assert.throws(() => secureMapbox(fakeMapboxgl().mapboxgl), /must run in the browser/);
   });
 
-  it('does not hammer the token endpoint while it is failing', async (context) => {
+  it('holds tile requests during a token outage and releases them all with the next token', async (context) => {
     context.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_700_000_000_000 });
-    const state = { calls: 0 };
+    const state = { calls: 0, failing: true };
     const secure = secureMapbox(fakeMapboxgl().mapboxgl, {
       baseUrl: base,
       getToken: async () => {
         state.calls += 1;
-        throw new Error('offline');
+        if (state.failing) throw new Error('offline');
+        return 'pk.recovered.signature';
       },
     });
     await assert.rejects(secure.ready);
-    await Promise.all(
+    const pending = Promise.all(
       Array.from({ length: 20 }, () =>
         secure.transformRequest(`${base}/v4/mapbox.mapbox-streets-v8/1/2/3.vector.pbf?sku=101abcdefghij`),
       ),
     );
-    assert.equal(state.calls, 1, 'tile requests wait for the backoff instead of each retrying');
+    await flush();
+    assert.equal(state.calls, 1, 'tile requests wait for the scheduled retry instead of each retrying');
+    context.mock.timers.tick(2_000);
+    await flush();
+    assert.equal(state.calls, 2, 'one retry after the backoff');
+    state.failing = false;
+    context.mock.timers.tick(4_000);
+    const released = await pending;
+    assert.equal(state.calls, 3);
+    assert.deepEqual(
+      new Set(released.map((parameters) => parameters.headers?.['x-mapbox-secure-token'])),
+      new Set(['pk.recovered.signature']),
+    );
     secure.stop();
+  });
+
+  it('stops retrying in the background once the token has expired and no map is waiting', async (context) => {
+    context.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_700_000_000_000 });
+    const state = { calls: 0, failing: false };
+    secureMapbox(fakeMapboxgl().mapboxgl, {
+      baseUrl: base,
+      getToken: async () => {
+        state.calls += 1;
+        if (state.failing) throw new Error('signed out');
+        return tokenExpiringAt(Date.now() + 60_000);
+      },
+    });
+    await flush();
+    state.failing = true;
+    await sequence(
+      Array.from({ length: 60 }, () => 5_000),
+      async (milliseconds) => {
+        context.mock.timers.tick(milliseconds);
+        await flush();
+      },
+    );
+    const settled = state.calls;
+    await sequence(
+      Array.from({ length: 60 }, () => 5_000),
+      async (milliseconds) => {
+        context.mock.timers.tick(milliseconds);
+        await flush();
+      },
+    );
+    assert.ok(settled <= 8, `retried ${settled - 1} times before expiry`);
+    assert.equal(state.calls, settled, 'no polling after expiry while nothing needs a token');
   });
 });
 
@@ -181,19 +277,95 @@ describe('secureMapbox in token mode', () => {
       baseUrl: base,
       getToken: async () => ({ token, expiresAt: Date.now() + 900_000 }),
     });
-    assert.equal(config.accessToken, PLACEHOLDER_TOKEN);
     await secure.ready;
-    assert.equal(config.accessToken, token);
-    assert.deepEqual(secure.transformRequest(`${base}/styles/v1/mapbox/streets-v12?access_token=${token}`), {
+    assert.equal(
+      config.accessToken,
+      PLACEHOLDER_TOKEN,
+      'GL JS never sees the per-user token, so its links cannot leak it',
+    );
+    assert.deepEqual(
+      [
+        secure.transformRequest(`${base}/styles/v1/mapbox/streets-v12?access_token=${PLACEHOLDER_TOKEN}`),
+        secure.transformRequest(
+          `${base}/rasterarrays/v1/mapbox.gfs-winds/1/2/3.mrt?sku=101abcdefghij&access_token=${PLACEHOLDER_TOKEN}`,
+        ),
+      ],
+      [
+        { url: `${base}/styles/v1/mapbox/streets-v12`, headers: { 'x-mapbox-secure-token': token } },
+        { url: `${base}/rasterarrays/v1/mapbox.gfs-winds/1/2/3.mrt?sku=101abcdefghij&access_token=${token}` },
+      ],
+    );
+    secure.stop();
+    assert.deepEqual(secure.transformRequest(`${base}/styles/v1/mapbox/streets-v12`), {
+      url: `${base}/styles/v1/mapbox/streets-v12`,
+      headers: {},
+    });
+  });
+
+  it('sends the token only to the endpoint itself, however a URL is spelled', async () => {
+    const token = 'pk.user.signature';
+    const secure = secureMapbox(fakeMapboxgl().mapboxgl, { baseUrl: base, getToken: async () => token });
+    await secure.ready;
+    const elsewhere = [
+      `${base}/../redirect?to=https://evil.example.com`,
+      `${base}/%2e%2e/redirect`,
+      `${base}/.%2E/redirect`,
+      'https://app.example.com/mapboxlookalike/styles',
+      'https://app.example.com.evil.example.com/mapbox/styles/v1/mapbox/streets-v12',
+      'http://app.example.com/mapbox/styles/v1/mapbox/streets-v12',
+    ];
+    assert.deepEqual(
+      elsewhere.map((url) => secure.transformRequest(url)),
+      elsewhere.map((url) => ({ url })),
+    );
+    assert.deepEqual(secure.transformRequest(`${base}/styles/v1/mapbox/../mapbox/streets-v12`), {
       url: `${base}/styles/v1/mapbox/streets-v12`,
       headers: { 'x-mapbox-secure-token': token },
     });
+  });
+
+  it('refreshes short-lived tokens at most once every half lifetime', async (context) => {
+    context.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_700_000_000_000 });
+    const state = { calls: 0 };
+    const secure = secureMapbox(fakeMapboxgl().mapboxgl, {
+      baseUrl: base,
+      getToken: async () => {
+        state.calls += 1;
+        return tokenExpiringAt(Date.now() + 20_000, String(state.calls));
+      },
+    });
+    await secure.ready;
+    await sequence(
+      Array.from({ length: 60 }, () => 1_000),
+      async (milliseconds) => {
+        context.mock.timers.tick(milliseconds);
+        await flush();
+      },
+    );
+    assert.equal(state.calls, 7, 'every 10 seconds for a 20-second token, not every second');
+    secure.stop();
+    await secure.refreshToken();
+    assert.equal(state.calls, 7, 'nothing is fetched after stop()');
+  });
+
+  it('waits patiently with long-lived tokens instead of overflowing the timer', async () => {
+    const state = { calls: 0 };
+    const secure = secureMapbox(fakeMapboxgl().mapboxgl, {
+      baseUrl: base,
+      getToken: async () => {
+        state.calls += 1;
+        return tokenExpiringAt(Date.now() + 45 * 86_400_000);
+      },
+    });
+    await secure.ready;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(state.calls, 1);
     secure.stop();
   });
 
   it('refreshes before expiry, backs off on failure and stops cleanly', async (context) => {
     context.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_700_000_000_000 });
-    const { mapboxgl, config } = fakeMapboxgl();
+    const { mapboxgl } = fakeMapboxgl();
     const state = { calls: 0, failing: false, errors: 0 };
     const secure = secureMapbox(mapboxgl, {
       baseUrl: base,
@@ -212,7 +384,8 @@ describe('secureMapbox in token mode', () => {
     assert.equal(state.calls, 1, 'not refreshed before 75% of the lifetime');
     context.mock.timers.tick(2_000);
     await flush();
-    assert.deepEqual([state.calls, config.accessToken?.endsWith('signature2')], [2, true]);
+    const style = await secure.transformRequest(`${base}/styles/v1/mapbox/streets-v12`);
+    assert.deepEqual([state.calls, style.headers?.['x-mapbox-secure-token']?.endsWith('signature2')], [2, true]);
     state.failing = true;
     context.mock.timers.tick(451_000);
     await flush();
@@ -302,11 +475,12 @@ describe('secureMapbox in token mode', () => {
     });
     await assert.rejects(secure.ready);
     const tile = `${base}/v4/mapbox.mapbox-streets-v8/1/2/3.vector.pbf?sku=101abcdefghij`;
-    await secure.transformRequest(tile);
+    const waiting = secure.transformRequest(tile);
     await flush();
     assert.deepEqual(reports, []);
     state.failing = false;
     await secure.refreshToken();
+    await waiting;
     await secure.transformRequest(tile);
     await flush();
     assert.deepEqual(reports, [state.issued]);
@@ -351,17 +525,25 @@ describe('secureMapbox in token mode', () => {
       },
     });
     await secure.ready;
-    secure.stop();
-    context.mock.timers.tick(120_000);
     state.failing = true;
-    await secure.transformRequest(`${base}/v4/mapbox.mapbox-streets-v8/1/2/3.vector.pbf?sku=101abcdefghij`);
+    await sequence(
+      Array.from({ length: 24 }, () => 5_000),
+      async (milliseconds) => {
+        context.mock.timers.tick(milliseconds);
+        await flush();
+      },
+    );
+    const tile = `${base}/v4/mapbox.mapbox-streets-v8/1/2/3.vector.pbf?sku=101abcdefghij`;
+    const waiting = secure.transformRequest(tile);
     await flush();
     assert.deepEqual(reports, []);
     state.failing = false;
     await secure.refreshToken();
-    await secure.transformRequest(`${base}/v4/mapbox.mapbox-streets-v8/1/2/3.vector.pbf?sku=101abcdefghij`);
+    await waiting;
+    await secure.transformRequest(tile);
     await flush();
     assert.equal(reports.length, 1);
+    secure.stop();
   });
 
   it('surfaces failures through ready and refuses secret-looking tokens', async () => {
@@ -373,7 +555,7 @@ describe('secureMapbox in token mode', () => {
     });
     const secret = secureMapbox(fakeMapboxgl().mapboxgl, { baseUrl: base, getToken: async () => 'sk.nope' });
     await assert.rejects(failing.ready, /not signed in/);
-    await assert.rejects(secret.ready, /starting with "s"/);
+    await assert.rejects(secret.ready, /secret token/);
     failing.stop();
     secret.stop();
   });

@@ -55,11 +55,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 22.12.0
+          node-version: 22.13.0
           cache: npm
       - run: npm ci
       - run: npm run build
       - name: Import the build with ESM and CommonJS
         run: |
           node --input-type=module --eval "const { createMapboxHandler, rules } = await import('./dist/index.js'); createMapboxHandler({ accessToken: 'pk.a.b', authorize: () => true, allow: [rules.mapRendering()] });"
-          node --eval "require('./dist/index.js'); require('./dist/client/index.js');"
+          node --eval "process.on('warning', (warning) => { throw warning; }); require('./dist/index.js'); require('./dist/client/index.js');"

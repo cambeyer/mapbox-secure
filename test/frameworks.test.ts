@@ -8,6 +8,7 @@ import {
   type MockMapbox,
   REAL_TOKEN,
   request,
+  sequence,
   startMockMapbox,
   startServer,
   TILE_BYTES,
@@ -106,6 +107,21 @@ describe('Express', () => {
     }
   });
 
+  it('forwards each path exactly once, so a doubled mount path is not the same resource', async () => {
+    const app = express();
+    app.use('/mapbox', handlerFor(() => true).middleware);
+    const server = await startServer(app);
+    try {
+      const statuses = await sequence(
+        ['/mapbox/styles/v1/mapbox/streets-v12', '/mapbox/mapbox/styles/v1/mapbox/streets-v12'],
+        async (path) => (await request(`${server.url}${path}`)).status,
+      );
+      assert.deepEqual(statuses, [200, 403]);
+    } finally {
+      await server.close();
+    }
+  });
+
   it('authenticates with per-user client tokens', async () => {
     const tokens = createClientTokens({ secret: 'express-test-secret-0123456789-abcdefghij' });
     const app = express();
@@ -134,9 +150,40 @@ describe('Express', () => {
   });
 });
 
+describe('Connect-style mounting (Connect, Vite, Fastify middie)', () => {
+  it('serves under a mount that strips the prefix and records only originalUrl', async () => {
+    const endpoint = handlerFor(() => true);
+    const server = await startServer((incoming, response) => {
+      const original = incoming.url ?? '/';
+      if (!original.startsWith('/mapbox/')) {
+        response.writeHead(404).end('app');
+        return;
+      }
+      Object.assign(incoming, { originalUrl: original, url: original.slice('/mapbox'.length) });
+      endpoint.middleware(incoming, response, () => response.writeHead(404).end('next'));
+    });
+    try {
+      const statuses = await sequence(
+        ['/mapbox/styles/v1/mapbox/streets-v12', '/mapbox/mapbox/styles/v1/mapbox/streets-v12', '/other'],
+        async (path) => (await request(`${server.url}${path}`)).status,
+      );
+      assert.deepEqual(statuses, [200, 403, 404]);
+      assert.deepEqual(
+        mock().requests.map((call) => call.path),
+        ['/styles/v1/mapbox/streets-v12'],
+      );
+    } finally {
+      await server.close();
+    }
+  });
+});
+
 describe('Fastify', () => {
-  it('works through handleNode with reply.hijack()', async () => {
+  it('works through handleNode with reply.hijack(), keeping headers set with reply.header()', async () => {
     const fastify = Fastify();
+    fastify.addHook('onRequest', async (_incoming, reply) => {
+      reply.header('access-control-allow-origin', 'https://app.example.com');
+    });
     const endpoint = handlerFor((info) => {
       const user = (info.context as { headers: Record<string, string | undefined> }).headers['x-test-user'];
       return user ? { id: user } : false;
@@ -145,6 +192,9 @@ describe('Fastify', () => {
       method: ['GET', 'HEAD'],
       url: '/mapbox/*',
       handler: (incoming, reply) => {
+        Object.entries(reply.getHeaders()).forEach(([name, value]) => {
+          if (value !== undefined) reply.raw.setHeader(name, value);
+        });
         reply.hijack();
         return endpoint.handleNode(incoming.raw, reply.raw, { context: incoming, ip: incoming.ip });
       },
@@ -156,7 +206,10 @@ describe('Fastify', () => {
       const tilejson = await request(`${server.url}/mapbox/v4/mapbox.mapbox-streets-v8.json`, {
         headers: { 'x-test-user': 'alice', 'accept-encoding': 'gzip' },
       });
-      assert.equal(tilejson.status, 200);
+      assert.deepEqual(
+        [tilejson.status, tilejson.headers['access-control-allow-origin']],
+        [200, 'https://app.example.com'],
+      );
       assert.ok(!tilejson.text.includes(REAL_TOKEN));
     } finally {
       await server.close();
@@ -182,6 +235,28 @@ describe('web handler (Next.js route handlers, Hono, …)', () => {
       make('/mapbox/v4/mapbox.mapbox-streets-v8.json', { headers: { cookie: 'sid=1' } }),
     );
     assert.ok(!(await tilejson.text()).includes(REAL_TOKEN));
+  });
+
+  it('returns uncompressed bodies on request, for hosts that drop Content-Encoding (Next.js)', async () => {
+    const responses = await Promise.all(
+      [tile(3, 0), '/mapbox/v4/mapbox.mapbox-streets-v8.json'].map((path) =>
+        endpoint().handleRequest(make(path, { headers: { cookie: 'sid=1', 'accept-encoding': 'gzip, br' } }), {
+          uncompressed: true,
+        }),
+      ),
+    );
+    assert.deepEqual(
+      responses.map((response) => response.headers.get('content-encoding')),
+      [null, null],
+    );
+    const [tileBody, tilejson] = await Promise.all([responses[0]?.arrayBuffer(), responses[1]?.text()]);
+    assert.deepEqual(Buffer.from(tileBody ?? new ArrayBuffer(0)), TILE_BYTES);
+    const document = JSON.parse(tilejson ?? '') as { tiles: string[] };
+    assert.match(document.tiles[0] ?? '', /access_token=pk\.x+\.x+$/);
+    assert.ok(
+      mock().requests.every((call) => call.headers['accept-encoding'] === 'br, gzip'),
+      'still compressed from Mapbox',
+    );
   });
 
   it('refuses anonymous requests, 404s outside the base path and handles HEAD', async () => {
