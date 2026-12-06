@@ -1,0 +1,9 @@
+language js
+
+or {
+  JsForStatement(),
+  JsForOfStatement(),
+  JsForInStatement(),
+  JsWhileStatement(),
+  JsDoWhileStatement()
+} as $loop where { register_diagnostic(span=$loop, message="Use map/filter/reduce instead of loops.") }

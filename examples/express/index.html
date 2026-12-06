@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>mapbox-secure example</title>
+    <link rel="stylesheet" href="/vendor/mapbox-gl/mapbox-gl.css" />
+    <script type="importmap">
+      { "imports": { "mapbox-secure/client": "/vendor/mapbox-secure/client/index.js" } }
+    </script>
+    <style>
+      body { margin: 0; font: 14px system-ui, sans-serif; }
+      header { display: flex; gap: 1rem; align-items: center; height: 3rem; padding: 0 1rem; border-bottom: 1px solid #ddd; }
+      form { display: flex; gap: 0.5rem; margin: 0; }
+      form[hidden] { display: none; }
+      #status { margin-left: auto; color: #555; }
+      #map { position: absolute; inset: 3rem 0 0 0; }
+      #panel {
+        position: absolute; top: 4rem; left: 1rem; z-index: 1; width: 22rem; padding: 0.75rem 1rem;
+        background: #fffe; border-radius: 8px; box-shadow: 0 2px 12px #0002;
+      }
+      #panel h2 { margin: 0 0 0.5rem; font-size: 14px; }
+      #panel dl { display: grid; grid-template-columns: auto 1fr; gap: 0.25rem 0.75rem; margin: 0 0 0.75rem; }
+      #panel dt { color: #777; }
+      #panel dd { margin: 0; overflow-wrap: anywhere; font-family: ui-monospace, monospace; font-size: 12px; }
+      #blocked-result { margin-top: 0.5rem; font-family: ui-monospace, monospace; font-size: 12px; }
+    </style>
+  </head>
+  <body>
+    <header>
+      <form id="sign-in" method="post" action="/login" hidden>
+        <input name="name" placeholder="Your name" required />
+        <button type="submit">Sign in</button>
+      </form>
+      <form id="sign-out" method="post" action="/logout" hidden>
+        <button type="submit">Sign out</button>
+      </form>
+      <nav><a href="/">Cookie mode</a> · <a href="/?mode=token">Per-user token mode</a></nav>
+      <span id="status"></span>
+    </header>
+    <div id="map"></div>
+    <aside id="panel">
+      <h2>What this browser knows</h2>
+      <dl>
+        <dt>Mode</dt>
+        <dd id="mode"></dd>
+        <dt>Requests go to</dt>
+        <dd id="base-url"></dd>
+        <dt>Token held here</dt>
+        <dd id="token"></dd>
+      </dl>
+      <button type="button" id="try-blocked">Try a blocked API (geocoding)</button>
+      <div id="blocked-result"></div>
+    </aside>
+    <script src="/vendor/mapbox-gl/mapbox-gl.js"></script>
+    <script type="module">
+      import { PLACEHOLDER_TOKEN, secureMapbox } from 'mapbox-secure/client';
+
+      const status = document.querySelector('#status');
+      const user = await fetch('/api/me').then((response) => response.json());
+      document.querySelector(user ? '#sign-out' : '#sign-in').hidden = false;
+      const tokenMode = new URLSearchParams(location.search).get('mode') === 'token';
+      status.textContent = user ? `Signed in as ${user.id}` : 'Signed out: map requests will be refused';
+      document.querySelector('#mode').textContent = tokenMode ? 'per-user token (header)' : 'session cookie';
+
+      const secure = secureMapbox(
+        mapboxgl,
+        tokenMode
+          ? {
+              getToken: () =>
+                fetch('/api/mapbox-token').then((response) =>
+                  response.ok ? response.json() : Promise.reject(new Error('Sign in to see the map.')),
+                ),
+            }
+          : {},
+      );
+      const showToken = () => {
+        const token = mapboxgl.accessToken ?? '';
+        document.querySelector('#token').textContent =
+          token === PLACEHOLDER_TOKEN ? `placeholder (useless): ${token.slice(0, 24)}…` : `short-lived, only valid here: ${token.slice(0, 24)}…`;
+      };
+      document.querySelector('#base-url').textContent = secure.baseUrl;
+      document.querySelector('#try-blocked').addEventListener('click', async () => {
+        const response = await fetch('/mapbox/geocoding/v5/mapbox.places/empire%20state.json');
+        document.querySelector('#blocked-result').textContent = `${response.status} ${(await response.json()).message}`;
+      });
+
+      try {
+        await secure.ready;
+        showToken();
+        const map = new mapboxgl.Map({
+          container: 'map',
+          style: 'mapbox://styles/mapbox/standard',
+          center: [-73.9857, 40.7484],
+          zoom: 15.5,
+          pitch: 60,
+          transformRequest: secure.transformRequest,
+        });
+        map.on('error', (event) => {
+          status.textContent = event.error?.status === 401 ? 'Sign in to see the map.' : String(event.error?.message);
+        });
+      } catch (error) {
+        showToken();
+        status.textContent = error.message;
+      }
+    </script>
+  </body>
+</html>

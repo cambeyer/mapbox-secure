@@ -1,0 +1,90 @@
+{
+  "name": "mapbox-secure",
+  "version": "0.1.0",
+  "description": "Keep your Mapbox access token off the client. Serve Mapbox GL JS through your own authenticated, allowlisted endpoint, with optional short-lived per-user tokens.",
+  "keywords": [
+    "access-control",
+    "access-token",
+    "authentication",
+    "express",
+    "fastify",
+    "hono",
+    "http2",
+    "koa",
+    "mapbox",
+    "mapbox-gl",
+    "mapbox-gl-js",
+    "nestjs",
+    "nextjs",
+    "security"
+  ],
+  "license": "MIT",
+  "author": "cambeyer",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/cambeyer/mapbox-secure.git"
+  },
+  "bugs": {
+    "url": "https://github.com/cambeyer/mapbox-secure/issues"
+  },
+  "homepage": "https://github.com/cambeyer/mapbox-secure#readme",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./client": {
+      "types": "./dist/client/index.d.ts",
+      "default": "./dist/client/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "typesVersions": {
+    "*": {
+      "client": [
+        "./dist/client/index.d.ts"
+      ]
+    }
+  },
+  "files": [
+    "dist",
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "sideEffects": false,
+  "engines": {
+    "node": ">=22.12"
+  },
+  "scripts": {
+    "build": "node --eval \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.build.json",
+    "check": "biome check . && tsc -p tsconfig.json",
+    "format": "biome check --write .",
+    "test": "node --test --test-timeout=30000 \"test/*.test.ts\"",
+    "test:e2e": "npm run build && node --test --test-timeout=180000 \"test/e2e/*.test.ts\"",
+    "test:live": "npm run build && node --test --test-timeout=300000 \"test/live/*.test.ts\"",
+    "example": "npm run build && node examples/express/server.js",
+    "prepublishOnly": "npm run check && npm test && npm run build"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.10",
+    "@types/express": "^5.0.6",
+    "@types/node": "^26.6.11",
+    "express": "^5.3.0",
+    "fastify": "^5.12.8",
+    "mapbox-gl": "^3.36.1",
+    "playwright-core": "^1.65.2",
+    "typescript": "^7.0.2"
+  },
+  "peerDependencies": {
+    "mapbox-gl": ">=3.26.0"
+  },
+  "peerDependenciesMeta": {
+    "mapbox-gl": {
+      "optional": true
+    }
+  }
+}

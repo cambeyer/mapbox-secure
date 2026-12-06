@@ -1,0 +1,196 @@
+import { Transform } from 'node:stream';
+import type { Zlib } from 'node:zlib';
+
+export const streamBufferBytes = 16 * 1024;
+const decodeBatchBytes = 64 * 1024;
+const minimumPartialSecret = 4;
+const maximumUnreleasedBytes = 1024 * 1024;
+const heldChunkOverheadBytes = 256;
+
+const compact = (chunk: Buffer) =>
+  chunk.byteLength * 2 < chunk.buffer.byteLength
+    ? Buffer.from(chunk.buffer.slice(chunk.byteOffset, chunk.byteOffset + chunk.byteLength))
+    : chunk;
+
+export class TrailingDataError extends Error {
+  constructor() {
+    super('Data after the end of the compressed body; the response was aborted');
+  }
+}
+
+export class UnproductiveBodyError extends Error {
+  constructor() {
+    super('Compressed data stopped producing output; the response was aborted');
+  }
+}
+
+export class TokenInBodyError extends Error {
+  constructor() {
+    super('The Mapbox access token appeared in a binary response; the response was aborted');
+  }
+}
+
+export interface Redactor {
+  text: (value: string) => string;
+  stream: () => Transform;
+  verify: (decoder: Transform & Zlib) => Transform;
+}
+
+interface VerifyState {
+  scanned: number;
+  found: boolean;
+  ended: boolean;
+  written: number;
+  unreleased: number;
+  held?: Buffer;
+  pending: { chunk: Buffer; end: number }[];
+  finish?: () => void;
+}
+
+interface Segment {
+  secret: Buffer;
+  secretText: string;
+  redacted: Buffer;
+  redactedText: string;
+}
+
+const replaceFrom = (buffer: Buffer, segment: Segment, from: number): Buffer => {
+  const index = buffer.indexOf(segment.secret, from);
+  if (index === -1) return buffer;
+  segment.redacted.copy(buffer, index);
+  return replaceFrom(buffer, segment, index + segment.secret.length);
+};
+
+export const createRedactor = (token: string): Redactor => {
+  const segments = [...new Set(token.split(/[^\w-]+/).filter((part) => part.length >= 8))].map(
+    (part): Segment => ({
+      secret: Buffer.from(part),
+      secretText: part,
+      redacted: Buffer.alloc(part.length, 'x'),
+      redactedText: 'x'.repeat(part.length),
+    }),
+  );
+  const overlap = Math.max(0, ...segments.map(({ secret }) => secret.length - 1));
+  const redactBuffer = (buffer: Buffer) =>
+    segments.reduce((result, segment) => replaceFrom(result, segment, 0), buffer);
+  const contains = (buffer: Buffer) => segments.some(({ secret }) => buffer.includes(secret));
+  const scanner = () => {
+    const rolling: { carry: Buffer } = { carry: Buffer.alloc(0) };
+    return {
+      scan: (chunk: Buffer) => {
+        const edge = Buffer.concat([rolling.carry, chunk.subarray(0, overlap)]);
+        rolling.carry =
+          chunk.length >= overlap
+            ? chunk.subarray(chunk.length - overlap)
+            : edge.subarray(Math.max(0, edge.length - overlap));
+        return contains(edge) || contains(chunk);
+      },
+      tail: () => rolling.carry,
+    };
+  };
+  const prefixAtEnd = (buffer: Buffer, secret: Buffer, from: number): number => {
+    const start = buffer.indexOf(secret[0] ?? 0, from);
+    if (start === -1 || buffer.length - start < minimumPartialSecret) return 0;
+    return buffer.compare(secret, 0, buffer.length - start, start) === 0
+      ? buffer.length - start
+      : prefixAtEnd(buffer, secret, start + 1);
+  };
+  const partialTailLength = (buffer: Buffer) =>
+    Math.max(
+      0,
+      ...segments.map(({ secret }) => prefixAtEnd(buffer, secret, Math.max(0, buffer.length - secret.length + 1))),
+    );
+  const maskPartialTail = (buffer: Buffer) => {
+    const size = partialTailLength(buffer);
+    return size === 0 ? buffer : Buffer.concat([buffer.subarray(0, buffer.length - size), Buffer.alloc(size, 'x')]);
+  };
+
+  return {
+    text: (value) =>
+      segments.reduce((result, { secretText, redactedText }) => result.replaceAll(secretText, redactedText), value),
+
+    stream: () => {
+      const state: { carry: Buffer } = { carry: Buffer.alloc(0) };
+      return new Transform({
+        highWaterMark: streamBufferBytes,
+        transform(chunk: Buffer, _encoding, callback) {
+          const combined = redactBuffer(state.carry.length === 0 ? chunk : Buffer.concat([state.carry, chunk]));
+          const boundary = Math.max(0, combined.length - overlap);
+          state.carry = combined.subarray(boundary);
+          callback(null, combined.subarray(0, boundary));
+        },
+        flush(callback) {
+          callback(null, maskPartialTail(state.carry));
+        },
+      });
+    },
+
+    verify: (decoder) => {
+      const scanRaw = scanner();
+      const scanDecoded = scanner();
+      const state: VerifyState = { scanned: 0, found: false, ended: false, written: 0, unreleased: 0, pending: [] };
+      const releasable = () => {
+        const firstBlocked = state.pending.findIndex(({ end }) => end + overlap > state.scanned);
+        return state.pending.splice(0, firstBlocked === -1 ? state.pending.length : firstBlocked);
+      };
+      const verifier = new Transform({
+        readableHighWaterMark: streamBufferBytes,
+        writableHighWaterMark: decodeBatchBytes,
+        writev(chunks, callback) {
+          this._write(Buffer.concat(chunks.map(({ chunk }) => chunk as Buffer)), 'binary', callback);
+        },
+        transform(chunk: Buffer, _encoding, callback) {
+          state.found ||= scanRaw.scan(chunk);
+          if (state.found) return callback(new TokenInBodyError());
+          if (state.ended) return callback(new TrailingDataError());
+          state.written += chunk.length;
+          decoder.write(chunk, (error) => {
+            if (error || state.found) return callback(error ?? new TokenInBodyError());
+            if (state.held) state.pending.push({ chunk: state.held, end: state.scanned });
+            state.unreleased += state.held ? state.held.length + heldChunkOverheadBytes : 0;
+            state.held = chunk;
+            releasable().forEach(({ chunk: ready }) => {
+              state.unreleased -= ready.length + heldChunkOverheadBytes;
+              this.push(ready);
+            });
+            const lingering = state.pending.at(-2);
+            if (lingering) lingering.chunk = compact(lingering.chunk);
+            callback(state.unreleased > maximumUnreleasedBytes ? new UnproductiveBodyError() : null);
+          });
+        },
+        flush(callback) {
+          const release = () => {
+            if (state.found || partialTailLength(scanDecoded.tail()) > 0) return callback(new TokenInBodyError());
+            if (decoder.bytesWritten !== state.written) {
+              return callback(new TrailingDataError());
+            }
+            [...state.pending.splice(0).map(({ chunk }) => chunk), ...(state.held ? [state.held] : [])].forEach(
+              (chunk) => {
+                this.push(chunk);
+              },
+            );
+            callback();
+          };
+          if (state.written === 0 || state.ended) return release();
+          state.finish = release;
+          decoder.end();
+        },
+        destroy(error, callback) {
+          decoder.destroy();
+          callback(error);
+        },
+      });
+      decoder
+        .on('data', (decoded: Buffer) => {
+          state.found ||= scanDecoded.scan(decoded);
+          state.scanned += decoded.length;
+        })
+        .on('error', (error) => verifier.destroy(error))
+        .on('end', () => {
+          state.ended = true;
+          state.finish?.();
+        });
+      return verifier;
+    },
+  };
+};
