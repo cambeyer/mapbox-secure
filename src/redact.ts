@@ -3,9 +3,16 @@ import type { Zlib } from 'node:zlib';
 
 export const streamBufferBytes = 16 * 1024;
 const decodeBatchBytes = 64 * 1024;
-const minimumPartialSecret = 4;
+const minimumPartialSecret = 8;
 const maximumUnreleasedBytes = 1024 * 1024;
 const heldChunkOverheadBytes = 256;
+const expansionFloorBytes = 16 * 1024 * 1024;
+const expansionCeilingBytes = 64 * 1024 * 1024;
+const maximumExpansionRatio = 100;
+
+export const tooExpanded = (decodedBytes: number, compressedBytes: number) =>
+  decodedBytes >
+  Math.min(expansionCeilingBytes, Math.max(expansionFloorBytes, compressedBytes * maximumExpansionRatio));
 
 const compact = (chunk: Buffer) =>
   chunk.byteLength * 2 < chunk.buffer.byteLength
@@ -15,20 +22,41 @@ const compact = (chunk: Buffer) =>
 export class TrailingDataError extends Error {
   constructor() {
     super('Data after the end of the compressed body; the response was aborted');
+    this.name = 'TrailingDataError';
   }
 }
 
 export class UnproductiveBodyError extends Error {
   constructor() {
     super('Compressed data stopped producing output; the response was aborted');
+    this.name = 'UnproductiveBodyError';
+  }
+}
+
+export class OversizedBodyError extends Error {
+  constructor() {
+    super('Compressed data expanded far beyond any map content; the response was aborted');
+    this.name = 'OversizedBodyError';
   }
 }
 
 export class TokenInBodyError extends Error {
   constructor() {
     super('The Mapbox access token appeared in a binary response; the response was aborted');
+    this.name = 'TokenInBodyError';
   }
 }
+
+export const expansionGuard = (decoder: Zlib): Transform => {
+  const tally = { decoded: 0 };
+  return new Transform({
+    highWaterMark: streamBufferBytes,
+    transform(chunk: Buffer, _encoding, callback) {
+      tally.decoded += chunk.length;
+      callback(tooExpanded(tally.decoded, decoder.bytesWritten) ? new OversizedBodyError() : null, chunk);
+    },
+  });
+};
 
 export interface Redactor {
   overlap: number;
@@ -43,7 +71,6 @@ interface VerifyState {
   ended: boolean;
   written: number;
   unreleased: number;
-  held?: Buffer;
   pending: { chunk: Buffer; end: number }[];
   finish?: () => void;
 }
@@ -55,12 +82,10 @@ interface Segment {
   redactedText: string;
 }
 
-const replaceFrom = (buffer: Buffer, segment: Segment, from: number): Buffer => {
-  const index = buffer.indexOf(segment.secret, from);
-  if (index === -1) return buffer;
-  segment.redacted.copy(buffer, index);
-  return replaceFrom(buffer, segment, index + segment.secret.length);
-};
+const replaceEvery = (buffer: Buffer, segment: Segment): Buffer =>
+  buffer.includes(segment.secret)
+    ? Buffer.from(buffer.toString('latin1').replaceAll(segment.secretText, segment.redactedText), 'latin1')
+    : buffer;
 
 export const createRedactor = (token: string): Redactor => {
   const segments = [...new Set(token.split(/[^\w-]+/).filter((part) => part.length >= 8))].map(
@@ -72,8 +97,7 @@ export const createRedactor = (token: string): Redactor => {
     }),
   );
   const overlap = Math.max(0, ...segments.map(({ secret }) => secret.length - 1));
-  const redactBuffer = (buffer: Buffer) =>
-    segments.reduce((result, segment) => replaceFrom(result, segment, 0), buffer);
+  const redactBuffer = (buffer: Buffer) => segments.reduce((result, segment) => replaceEvery(result, segment), buffer);
   const contains = (buffer: Buffer) => segments.some(({ secret }) => buffer.includes(secret));
   const scanner = () => {
     const rolling: { carry: Buffer } = { carry: Buffer.alloc(0) };
@@ -148,9 +172,8 @@ export const createRedactor = (token: string): Redactor => {
           state.written += chunk.length;
           decoder.write(chunk, (error) => {
             if (error || state.found) return callback(error ?? new TokenInBodyError());
-            if (state.held) state.pending.push({ chunk: state.held, end: state.scanned });
-            state.unreleased += state.held ? state.held.length + heldChunkOverheadBytes : 0;
-            state.held = chunk;
+            state.pending.push({ chunk, end: state.scanned });
+            state.unreleased += chunk.length + heldChunkOverheadBytes;
             releasable().forEach(({ chunk: ready }) => {
               state.unreleased -= ready.length + heldChunkOverheadBytes;
               this.push(ready);
@@ -166,11 +189,9 @@ export const createRedactor = (token: string): Redactor => {
             if (decoder.bytesWritten !== state.written) {
               return callback(new TrailingDataError());
             }
-            [...state.pending.splice(0).map(({ chunk }) => chunk), ...(state.held ? [state.held] : [])].forEach(
-              (chunk) => {
-                this.push(chunk);
-              },
-            );
+            state.pending.splice(0).forEach(({ chunk }) => {
+              this.push(chunk);
+            });
             callback();
           };
           if (state.written === 0 || state.ended) return release();
@@ -186,6 +207,7 @@ export const createRedactor = (token: string): Redactor => {
         .on('data', (decoded: Buffer) => {
           state.found ||= scanDecoded.scan(decoded);
           state.scanned += decoded.length;
+          if (tooExpanded(state.scanned, decoder.bytesWritten)) verifier.destroy(new OversizedBodyError());
         })
         .on('error', (error) => verifier.destroy(error))
         .on('end', () => {

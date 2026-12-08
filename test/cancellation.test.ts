@@ -312,8 +312,26 @@ const stages = (events: MapboxEvent[]) =>
         await reader?.cancel();
         await until(() => mock().calls[1]?.closedAt !== undefined, 1000);
         await until(() => events.length === 2);
+
+        mock().behave(streamEvery(10_000));
+        const leaving = new AbortController();
+        const slow = await endpoint.handleRequest(
+          new Request(`https://app.example.com${tile(3)}`, { signal: leaving.signal }),
+        );
+        const slowReader = slow.body?.getReader();
+        await slowReader?.read();
+        const waiting = slowReader?.read();
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        leaving.abort();
+        await assert.rejects(
+          Promise.resolve(waiting),
+          { name: 'AbortError' },
+          'a cancellation is never a Mapbox failure',
+        );
+        await until(() => events.length === 3);
         assert.deepEqual(stages(events), [
           ['cancelled', 'awaiting-upstream'],
+          ['cancelled', 'streaming'],
           ['cancelled', 'streaming'],
         ]);
       } finally {
@@ -473,6 +491,8 @@ describe('upstream bodies that stop without ending', () => {
         signal: new AbortController().signal,
         stalledSignal: new AbortController().signal,
         onProgress: ignore,
+        watchOutflow: ignore,
+        browserIdleAllowanceMs: 0,
         finish: (_bytes, error) => {
           outcome.error = error;
         },

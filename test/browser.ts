@@ -33,7 +33,7 @@ export const mapPage = (mapOptions: Record<string, unknown>) => `<!doctype html>
   const tokenMode = new URLSearchParams(location.search).get('mode') === 'token';
   try {
     const secure = secureMapbox(mapboxgl, tokenMode ? {
-      getToken: () => fetch('/api/mapbox-token').then((response) => { if (!response.ok) throw new Error('no token'); return response.json(); }),
+      getToken: ({ signal }) => fetch('/api/mapbox-token', { signal }).then((response) => { if (!response.ok) throw new Error('no token'); return response.json(); }),
     } : {});
     await secure.ready;
     const map = new mapboxgl.Map({ container: 'map', ...${JSON.stringify(mapOptions)}, transformRequest: secure.transformRequest });

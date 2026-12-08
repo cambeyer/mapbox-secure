@@ -5,10 +5,11 @@ export type Awaitable<Value> = Value | Promise<Value>;
 export interface MapboxRequestInfo {
   /** `GET` or `HEAD` (anything else is refused before `authorize` runs). */
   readonly method: string;
-  /** Mapbox API path without your mount path or query, e.g. `/styles/v1/mapbox/streets-v12`. Percent-encoded exactly as forwarded. */
+  /** Mapbox API path without your mount path or query, e.g. `/styles/v1/mapbox/streets-v12`. Percent-encoded, with encoded letters and digits decoded (`%61cme` is `acme`), as forwarded; Node's URL parser may further percent-encode characters such as `"` and `{`. */
   readonly path: string;
-  /** Query parameters from the browser, minus `access_token` and `sku`. */
+  /** Query parameters from the browser, minus `access_token` and `sku`. Read-only: changing it doesn't change what is forwarded. */
   readonly query: URLSearchParams;
+  /** Incoming request headers. Read-only. */
   readonly headers: Headers;
   /** Per-user token sent by the browser (header or `access_token`), or `undefined` for none/the placeholder. */
   readonly clientToken: string | undefined;
@@ -31,10 +32,10 @@ export type AuthorizeFunction<Principal> = (
 ) => Awaitable<Principal | false | null | undefined>;
 
 export interface RuleObject<Principal = unknown> {
-  name?: string;
+  name?: string | undefined;
   /** Glob (`*` = one segment, `**` = any) or `^`-anchored RegExp, matched against `path`. */
-  path?: string | RegExp;
-  when?: (request: AuthorizedRequestInfo<Principal>) => Awaitable<boolean>;
+  path?: string | RegExp | undefined;
+  when?: ((request: AuthorizedRequestInfo<Principal>) => Awaitable<boolean>) | undefined;
 }
 
 export type AllowRule<Principal = unknown> =
@@ -98,23 +99,23 @@ export interface MapboxHandlerOptions<Principal> {
   /** What may be fetched; everything else gets 403. */
   allow: readonly AllowRule<Principal>[];
   /** Where the handler is mounted. Default `/mapbox`. */
-  basePath?: string;
+  basePath?: string | undefined;
   /** `report` forwards non-allowlisted requests and flags them in events. Default `enforce`. */
-  allowlistMode?: 'enforce' | 'report';
+  allowlistMode?: 'enforce' | 'report' | undefined;
   /** Refuse tile requests without GL JS's `sku` (they would bill per request). Default `true`. */
-  requireSku?: boolean;
+  requireSku?: boolean | undefined;
   /** `Sec-Fetch-Site` values to accept (requests without the header are judged by `authorize` alone). Default `['same-origin', 'none']`. */
-  allowedFetchSites?: readonly FetchSite[];
+  allowedFetchSites?: readonly FetchSite[] | undefined;
   /** Default `https://api.mapbox.com`. */
-  upstream?: string;
+  upstream?: string | undefined;
   /** Talk to Mapbox over pooled HTTP/2 connections (cheap cancellation). Default: `true` for https without an `agent`. */
-  http2?: boolean;
+  http2?: boolean | undefined;
   /** `Referer` sent upstream, for URL-restricted tokens. */
-  referer?: string;
-  /** Abort when nothing moves (no response headers, or no data in either direction) for this long. Default 15000. */
-  timeoutMs?: number;
+  referer?: string | undefined;
+  /** Abort when nothing moves (no response headers, or no data in either direction) for this long; a browser that is behind gets four times as long. Default 15000. */
+  timeoutMs?: number | undefined;
   /** HTTP/1.1 agent (implies `http2: false`). */
-  agent?: Agent;
+  agent?: Agent | undefined;
   /** One event per request: completed, cancelled, denied or error. */
-  onEvent?: (event: MapboxEvent<Principal>) => unknown;
+  onEvent?: ((event: MapboxEvent<Principal>) => unknown) | undefined;
 }

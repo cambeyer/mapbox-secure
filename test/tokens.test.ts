@@ -16,6 +16,14 @@ describe('client tokens', () => {
     );
   });
 
+  it('issues a different token every time, even for the same claims in the same second', (context) => {
+    context.mock.timers.enable({ apis: ['Date'], now: 1_700_000_000_000 });
+    const tokens = createClientTokens({ secret });
+    const [first, second] = [tokens.issue({ sub: 'user-42' }), tokens.issue({ sub: 'user-42' })];
+    assert.notEqual(first.token, second.token);
+    assert.deepEqual(tokens.verify(first.token), tokens.verify(second.token));
+  });
+
   it('rejects forged, tampered, foreign and malformed tokens', () => {
     const tokens = createClientTokens({ secret });
     const { token } = tokens.issue({ sub: 'user-42' });
@@ -78,14 +86,49 @@ describe('client tokens', () => {
     [Number.NaN, Number.POSITIVE_INFINITY, -1, '30' as unknown as number].forEach((clockSkewSeconds) => {
       assert.throws(() => createClientTokens({ secret, clockSkewSeconds }), /clockSkewSeconds/);
     });
-    [Number.NaN, Number.POSITIVE_INFINITY, 0, '900' as unknown as number].forEach((ttlSeconds) => {
+    [Number.NaN, Number.POSITIVE_INFINITY, 0, 9, '900' as unknown as number].forEach((ttlSeconds) => {
       assert.throws(() => createClientTokens({ secret, ttlSeconds }), /ttlSeconds/);
       assert.throws(() => createClientTokens({ secret }).issue({ sub: 'user' }, { ttlSeconds }), /ttlSeconds/);
     });
   });
 
+  it('refuses to issue a token too long to verify or send', () => {
+    const tokens = createClientTokens({ secret });
+    assert.throws(() => tokens.issue({ sub: 'user', profile: 'x'.repeat(3_000) }), /keep claims small/);
+    assert.ok(tokens.verify(tokens.issue({ sub: 'user', profile: 'x'.repeat(1_000) }).token));
+  });
+
   it('refuses weak secrets and Mapbox tokens as secrets', () => {
     assert.throws(() => createClientTokens({ secret: 'short' }), /at least 32/);
+    assert.throws(() => createClientTokens({} as never), /at least 32/);
+    assert.throws(() => createClientTokens({ secret, ttl: 60 } as never), /has no option "ttl"/);
+    assert.throws(() => createClientTokens({ secret }).issue({ sub: 'user', id: 1n } as never), /JSON values/);
+    assert.throws(
+      () => createClientTokens({ secret }).issue({ sub: 'user' }, { ttl: 60 } as never),
+      /has no option "ttl"/,
+    );
+    const sneaky = { sub: 'user', toJSON: () => ({ sub: 'user', exp: 9_999_999_999 }) };
+    const { token, expiresAt } = createClientTokens({ secret }).issue(sneaky);
+    const payload = JSON.parse(Buffer.from(token.split('.')[1] ?? '', 'base64url').toString()) as { exp: number };
+    assert.equal(payload.exp * 1000, expiresAt);
+    [
+      Object.create({ sub: 'inherited' }),
+      new (class {
+        get sub() {
+          return 'getter';
+        }
+      })(),
+      { sub: 'user', toJSON: () => ({ plan: 'pro' }) },
+      { sub: 'user', toJSON: () => ['user'] },
+    ].forEach((claims) => {
+      assert.throws(
+        () => createClientTokens({ secret }).issue(claims),
+        /non-empty string `sub`/,
+        'a `sub` the signed claims would lose is refused, not issued into a token verify() refuses',
+      );
+    });
+    assert.throws(() => createClientTokens(undefined as never), /at least 32/);
+    assert.throws(() => createClientTokens({ secret: 42 as never }), /at least 32/);
     assert.throws(
       () => createClientTokens({ secret: 'pk.eyJ1IjoiYWNtZSIsImEiOiJjbHgxMjMifQ.abcdefghijklmnopqrstuv' }),
       /looks like a Mapbox token/,

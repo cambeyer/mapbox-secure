@@ -2,7 +2,8 @@ import http, { type Agent, type IncomingHttpHeaders } from 'node:http';
 import http2, { type ClientHttp2Session, type ClientHttp2Stream } from 'node:http2';
 import https from 'node:https';
 import type { Socket } from 'node:net';
-import type { Readable } from 'node:stream';
+import { finished, PassThrough, type Readable } from 'node:stream';
+import { TLSSocket } from 'node:tls';
 
 interface UpstreamRequest {
   method: string;
@@ -28,7 +29,9 @@ interface PooledSession {
   established: boolean;
   retired: boolean;
   checking: boolean;
+  socketClosed: boolean;
   answeredAt: number;
+  streams: Map<ClientHttp2Stream, () => void>;
   cancelGrace?: () => void;
 }
 
@@ -48,33 +51,92 @@ const assumedStreamLimit = 100;
 const maximumStreamsPerSession = 128;
 const sessionMemoryMegabytes = (2 * streamWindowBytes * maximumStreamsPerSession) / (1024 * 1024);
 const idleSocketsPerOrigin = 1024;
-const resetsPerSession = 500;
+const resetsPerSession = 200;
 const refusedRetries = 3;
 const stalledHandshakePinMs = 60_000;
 const http1OnlyErrorCodes = ['ERR_HTTP2_ERROR', 'ERR_SSL_TLSV1_ALERT_NO_APPLICATION_PROTOCOL'];
+const staleSocketErrorCodes = ['ECONNRESET', 'EPIPE'];
+const unreachableErrorCode = /^(?:ENOTFOUND|EAI_|ECONNREFUSED|EHOSTUNREACH|ENETUNREACH)/;
+const bodyBufferBytes = streamWindowBytes;
+
+const errorChain = (error: unknown, depth = 0): NodeJS.ErrnoException[] =>
+  error instanceof Error && depth <= 4
+    ? [
+        error,
+        ...errorChain(error.cause, depth + 1),
+        ...(error instanceof AggregateError ? error.errors.flatMap((inner) => errorChain(inner, depth + 1)) : []),
+      ]
+    : [];
+
+const everyValue = (rawHeaders: readonly string[] | undefined, name: string) =>
+  (rawHeaders ?? []).flatMap((field, index) =>
+    index % 2 === 0 && field.toLowerCase() === name ? [rawHeaders?.[index + 1] ?? ''] : [],
+  );
+
+const unreachableCause = (error: unknown) =>
+  errorChain(error).find(
+    (candidate) =>
+      !(candidate instanceof AggregateError) &&
+      typeof candidate.code === 'string' &&
+      unreachableErrorCode.test(candidate.code),
+  );
+
+const plainSocketMessage =
+  '`agent` gave an https request a connection without TLS, so it was not sent; use an https.Agent or a tunnelling agent such as HttpsProxyAgent';
 
 export const createHttp1Transport = (agent?: Agent): Transport => {
   const options = { keepAlive: true, maxFreeSockets: idleSocketsPerOrigin, timeout: sessionIdleMs };
   const agents = agent
     ? { http: agent, https: agent }
     : { http: new http.Agent(options), https: new https.Agent(options) };
-  return (url, { method, headers, signal }) =>
+  const send = (url: URL, { method, headers, signal }: UpstreamRequest): Promise<UpstreamResponse> =>
     new Promise((resolve, reject) => {
       const secure = url.protocol === 'https:';
-      (secure ? https : http)
-        .request(url, { method, headers, signal, agent: secure ? agents.https : agents.http }, (response) =>
+      const progress: { responded: boolean; failed: boolean; response?: http.IncomingMessage } = {
+        responded: false,
+        failed: false,
+      };
+      const outgoing = (secure ? https : http).request(
+        url,
+        { method, headers, signal, agent: secure ? agents.https : agents.http },
+        (response) => {
+          progress.responded = true;
+          progress.response = response;
           resolve({
             status: response.statusCode ?? 502,
             headers: response.headers,
             body: response.on('error', () => undefined),
-            complete: () => response.complete,
+            complete: () => response.complete && !progress.failed,
             cancel: () => response.destroy(),
-          }),
-        )
-        .on('error', (error) => reject(error instanceof AggregateError ? (error.errors[0] ?? error) : error))
+          });
+        },
+      );
+      const abandon = () => {
+        outgoing.destroy();
+        reject(signal.reason);
+      };
+      signal.addEventListener('abort', abandon, { once: true });
+      outgoing
+        .once('socket', (socket) => {
+          if (secure && !(socket instanceof TLSSocket)) outgoing.destroy(new Error(plainSocketMessage));
+        })
+        .once('close', () => signal.removeEventListener('abort', abandon))
+        .on('error', (error: NodeJS.ErrnoException) => {
+          if (progress.response) {
+            if (progress.response.complete) return;
+            progress.failed = true;
+            progress.response.destroy(error);
+            return;
+          }
+          const stale =
+            outgoing.reusedSocket && !progress.responded && staleSocketErrorCodes.includes(error.code ?? '');
+          if (stale && !signal.aborted) return resolve(send(url, { method, headers, signal }));
+          reject(error instanceof AggregateError ? (error.errors[0] ?? error) : error);
+        })
         .on('close', () => reject(new Error('Mapbox closed the connection without responding')))
         .end();
     });
+  return send;
 };
 
 export const afterPendingInput = (delayMs: number, callback: () => void, { keepAlive = false } = {}) => {
@@ -102,19 +164,22 @@ export const createHttp2Transport = ({
   const fallback = createHttp1Transport();
   const http1Until = new Map<string, number>();
 
-  const usable = ({ session, retired }: PooledSession) => !retired && !session.closed && !session.destroyed;
+  const alive = ({ session, retired }: PooledSession) => !retired && !session.closed && !session.destroyed;
 
   const pinned = (origin: string) => (http1Until.get(origin) ?? 0) > Date.now();
 
   const pinHttp1 = (origin: string, durationMs: number) => {
-    const healthy = (pools.get(origin) ?? []).some((entry) => entry.established && usable(entry));
+    const healthy = (pools.get(origin) ?? []).some((entry) => entry.established && alive(entry));
     if (!healthy) http1Until.set(origin, Date.now() + durationMs);
   };
 
   const shutDown = (entry: PooledSession) => {
-    const lingering = entry.session.closed || entry.session.connecting;
     entry.session.destroy();
-    if (lingering) entry.socket?.destroy();
+    const { socket } = entry;
+    if (socket === undefined || socket.destroyed) return;
+    if (!entry.established || socket.writableFinished) return void socket.destroy();
+    socket.unref();
+    socket.once('finish', () => socket.destroy());
   };
 
   const closeIfIdle = (entry: PooledSession) => {
@@ -129,6 +194,23 @@ export const createHttp2Transport = ({
 
   const retire = (entry: PooledSession) => {
     entry.retired = true;
+    closeIfIdle(entry);
+  };
+
+  const rescue = (entry: PooledSession) => {
+    entry.streams.forEach((save) => {
+      save();
+    });
+  };
+
+  const abandonSilent = (entry: PooledSession) => {
+    const failure = new Error('Mapbox stopped answering on this HTTP/2 connection');
+    entry.retired = true;
+    [...entry.streams.keys()]
+      .filter((stream) => !stream.closed)
+      .forEach((stream) => {
+        stream.destroy(failure);
+      });
     closeIfIdle(entry);
   };
 
@@ -150,6 +232,8 @@ export const createHttp2Transport = ({
       retired: false,
       checking: false,
       answeredAt: Number.NEGATIVE_INFINITY,
+      socketClosed: false,
+      streams: new Map(),
     };
     const cancelConnectDeadline = afterPendingInput(connectTimeoutMs, () => {
       if (entry.session.connecting) entry.session.destroy(new Error('Could not connect to Mapbox'));
@@ -172,13 +256,22 @@ export const createHttp2Transport = ({
         entry.session.destroy(new Error('Mapbox allows no HTTP/2 streams'));
         pinHttp1(origin, stalledHandshakePinMs);
       })
-      .on('goaway', () => retire(entry))
+      .on('goaway', () => {
+        rescue(entry);
+        retire(entry);
+      })
       .on('error', (error: NodeJS.ErrnoException) => {
         if (!entry.established && http1OnlyErrorCodes.includes(error.code ?? '')) pinHttp1(origin, http1OnlyPinMs);
       })
       .once('close', cancelConnectDeadline);
     entry.session.setTimeout(sessionIdleMs, () => retire(entry));
-    entry.socket = entry.session.socket.on('connectionAttempt', () => entry.session.unref());
+    entry.socket = entry.session.socket
+      .on('connectionAttempt', () => entry.session.unref())
+      .prependListener('error', () => rescue(entry))
+      .prependListener('close', () => {
+        entry.socketClosed = true;
+        rescue(entry);
+      });
     return entry;
   };
 
@@ -191,9 +284,12 @@ export const createHttp2Transport = ({
     );
 
   const acquire = (origin: string, avoid: PooledSession | undefined): PooledSession => {
-    const pool = (pools.get(origin) ?? []).filter(usable);
+    const pool = (pools.get(origin) ?? []).filter(alive);
     const available = pool
-      .filter((entry) => entry !== avoid && entry.active < capacity(origin, entry))
+      .filter(
+        (entry) =>
+          entry !== avoid && entry.resets + entry.active < resetsPerSession && entry.active < capacity(origin, entry),
+      )
       .reduce<PooledSession | undefined>(
         (best, entry) => (best && best.active <= entry.active ? best : entry),
         undefined,
@@ -232,7 +328,7 @@ export const createHttp2Transport = ({
           check.bytesReadWhenArmed = bytesRead();
           return arm();
         }
-        entry.session.destroy(new Error('Mapbox stopped answering on this HTTP/2 connection'));
+        abandonSilent(entry);
       });
     };
     setImmediate(() => {
@@ -246,7 +342,12 @@ export const createHttp2Transport = ({
 
   const viaHttp2 = (entry: PooledSession, url: URL, { method, headers, signal }: UpstreamRequest) =>
     new Promise<UpstreamResponse>((resolve, reject) => {
-      const state: { responded: boolean; probe?: NodeJS.Timeout; stream?: ClientHttp2Stream } = { responded: false };
+      const state: {
+        responded: boolean;
+        probe?: NodeJS.Timeout;
+        stream?: ClientHttp2Stream;
+        quietIsExpected: () => boolean;
+      } = { responded: false, quietIsExpected: () => false };
       const failure = (message: string, cause?: unknown) =>
         entry.established
           ? new StreamFailure(message, state.stream?.rstCode === http2.constants.NGHTTP2_REFUSED_STREAM, { cause })
@@ -255,23 +356,54 @@ export const createHttp2Transport = ({
         state.probe = setTimeout(() => {
           const wait = untilStale(entry);
           if (wait > 0) return scheduleProbe(wait);
-          checkHealth(entry);
+          if (!state.quietIsExpected()) checkHealth(entry);
           scheduleProbe(healthCheckMs);
         }, delayMs).unref();
       };
       scheduleProbe(healthCheckMs);
-      const onResponse = (stream: ClientHttp2Stream, responseHeaders: http2.IncomingHttpHeaders) => {
+      const ending = { whole: false, arrived: false, save: (): void => undefined };
+      const onResponse = (
+        stream: ClientHttp2Stream,
+        receivedHeaders: http2.IncomingHttpHeaders,
+        rawHeaders: readonly string[] | undefined,
+      ) => {
         state.responded = true;
-        clearTimeout(state.probe);
-        const ending = { whole: false };
-        stream.once('end', () => {
-          ending.whole = !stream.destroyed;
+        const rescued = { done: false };
+        const whole = () => rescued.done || (ending.whole && !stream.rstCode);
+        const encodings = everyValue(rawHeaders, 'content-encoding');
+        const responseHeaders =
+          encodings.length > 1 ? { ...receivedHeaders, 'content-encoding': encodings.join(', ') } : receivedHeaders;
+        const body = new PassThrough({ highWaterMark: bodyBufferBytes }).on('error', () => undefined);
+        const arrival = { last: performance.now() };
+        stream.on('data', () => {
+          arrival.last = performance.now();
+        });
+        state.quietIsExpected = () =>
+          stream.closed || body.writableNeedDrain || performance.now() - arrival.last < healthCheckMs;
+        ending.save = () => {
+          if (rescued.done) return;
+          if (stream.readableLength > 0) stream.read(stream.readableLength);
+          rescued.done = true;
+          if (!body.writableEnded) body.end();
+        };
+        stream.pipe(body);
+        if (ending.arrived) ending.save();
+        finished(stream, (error) => {
+          if (rescued.done || (!error && !stream.rstCode)) return;
+          const cause =
+            error ??
+            new Error(
+              entry.socketClosed
+                ? 'Mapbox closed the connection mid-response'
+                : `HTTP/2 stream reset with code ${stream.rstCode}`,
+            );
+          body.destroy(new Error('Mapbox ended the response early', { cause }));
         });
         resolve({
           status: Number(responseHeaders[':status'] ?? 502),
           headers: responseHeaders,
-          body: stream,
-          complete: () => ending.whole && !stream.rstCode,
+          body,
+          complete: whole,
           cancel: () => {
             stream.close(http2.constants.NGHTTP2_CANCEL);
             stream.destroy();
@@ -284,13 +416,23 @@ export const createHttp2Transport = ({
           { signal, endStream: true },
         );
         state.stream = stream;
+        entry.streams.set(stream, () => {
+          ending.arrived ||= stream.closed && !stream.destroyed && stream.rstCode === http2.constants.NGHTTP2_NO_ERROR;
+          if (ending.arrived) ending.save();
+        });
         stream
+          .once('end', () => {
+            ending.whole = !stream.destroyed;
+          })
           .on('error', () => undefined)
-          .once('response', (responseHeaders) => onResponse(stream, responseHeaders))
+          .once('response', (responseHeaders, _flags, rawHeaders?: string[]) =>
+            onResponse(stream, responseHeaders, rawHeaders),
+          )
           .once('error', (error) => reject(failure(error.message, error)))
           .once('close', () => {
             clearTimeout(state.probe);
             entry.active -= 1;
+            entry.streams.delete(stream);
             if (stream.rstCode === http2.constants.NGHTTP2_CANCEL && stream.id !== undefined) countReset(entry);
             closeIfIdle(entry);
             if (state.responded) return;
@@ -317,6 +459,8 @@ export const createHttp2Transport = ({
       resolve(viaHttp2(tried.entry, url, request));
     }).catch((error: unknown) => {
       if (request.signal.aborted) throw error;
+      const cause = unreachableCause(error);
+      if (cause) throw cause;
       if (!(error instanceof StreamFailure)) return fallback(url, request);
       if (error.refused && refusals < refusedRetries) return attempt(url, request, retried, refusals + 1, tried.entry);
       return retried || pinned(url.origin)

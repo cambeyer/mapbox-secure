@@ -70,7 +70,7 @@ describe('rules against real Mapbox GL JS traffic', () => {
 });
 
 describe('rule helpers', () => {
-  it('styles() matches style documents, sprites and icon sets of only the listed styles', async () => {
+  it('styles() matches published style documents, sprites and icon sets of only the listed styles', async () => {
     const rule = rules.styles('mapbox/streets-v12', 'acme/*');
     assert.deepEqual(
       await allowed(rule, [
@@ -80,8 +80,10 @@ describe('rule helpers', () => {
         '/styles/v1/acme/clx1abc/iconset.pbf',
         '/styles/v1/mapbox/outdoors-v12',
         '/styles/v1/mapbox/streets-v12/static/0,0,2/300x200',
+        '/styles/v1/acme/clx1abc/draft/sprite.json',
+        '/styles/v1/mapbox/streets-v12/draft/iconset.pbf',
       ]).then((results) => results.map(([, isAllowed]) => isAllowed)),
-      [true, true, true, true, false, false],
+      [true, true, true, true, false, false, false, false],
     );
   });
 
@@ -108,8 +110,61 @@ describe('rule helpers', () => {
       ]),
       [],
     );
+    const geocoding = rules.geocoding();
+    const permanence = await Promise.all(
+      ['', 'permanent=false', 'permanent=true', 'Permanent=TRUE', 'permanent=1', 'perm%61nent=true'].map((query) =>
+        geocoding.when(info('/search/geocode/v6/forward', true, query)),
+      ),
+    );
+    assert.deepEqual(permanence, [true, true, false, false, false, false], 'permanent geocoding has no free tier');
     assert.deepEqual(await allowedPaths(rules.directions('walking'), ['/directions/v5/mapbox/driving/1,2;3,4']), []);
     assert.equal((await allowed(rules.searchBox(), ['/search/searchbox/v1/retrieve/abc']))[0]?.[1], true);
+  });
+
+  it('anchors every alternative of a RegExp rule at the start of the path', () => {
+    const [rule] = compileRules([/^\/fonts\/v1\/acme\/|\/v4\/acme\./]);
+    const allows = (path: string) => rule?.test(info(path));
+    assert.deepEqual(
+      ['/fonts/v1/acme/Sans/0-255.pbf', '/v4/acme.roads.json', '/geocoding/v5/mapbox.places/v4/acme.json'].map(allows),
+      [true, true, false],
+    );
+  });
+
+  it('matches globs with several ** quickly, even on long paths', () => {
+    const [rule] = compileRules(['/a/**/b/**/c/**/d/**.json']);
+    const allows = (path: string) => rule?.test(info(path));
+    assert.deepEqual(
+      [
+        '/a/1/b/2/c/3/d/4.json',
+        '/a/x/b/b/c/y/c/d/d/z.json',
+        '/a/b/c/d/x.json',
+        '/a/1/d/2/c/3/b/4.json',
+        '/a/1/b/2/c/3/d/4.png',
+      ].map(allows),
+      [true, true, false, false, false],
+    );
+    const started = performance.now();
+    assert.equal(allows(`/a/${'b/c/d/'.repeat(340)}x`), false);
+    const elapsed = performance.now() - started;
+    assert.ok(elapsed < 500, `a 2 KB path took ${Math.round(elapsed)} ms`);
+  });
+
+  it('matches globs and helper patterns with several * in one segment quickly, even on long paths', () => {
+    const [segments] = compileRules(['/v4/*.*.*']);
+    const styles = rules.styles('*/*-*-*');
+    assert.deepEqual(
+      ['/v4/a.b.c', '/v4/a.b', '/v4/a.b.c/d'].map((path) => segments?.test(info(path))),
+      [true, false, false],
+    );
+    assert.deepEqual(
+      ['/styles/v1/x/a-b-c', '/styles/v1/x/a-b'].map((path) => styles.when(info(path))),
+      [true, false],
+    );
+    const started = performance.now();
+    assert.equal(segments?.test(info(`/v4/${'.'.repeat(4_000)}/x`)), false);
+    assert.equal(styles.when(info(`/styles/v1/a/${'-'.repeat(2_000)}!`)), false);
+    const elapsed = performance.now() - started;
+    assert.ok(elapsed < 500, `long paths took ${Math.round(elapsed)} ms`);
   });
 
   it('custom rules: globs, anchored regexes (even /g ones), functions and principal-aware objects', async () => {

@@ -1,17 +1,27 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
 import diagnostics from 'node:diagnostics_channel';
 import { EventEmitter } from 'node:events';
 import http2 from 'node:http2';
 import net from 'node:net';
 import { buffer } from 'node:stream/consumers';
 import { describe, it } from 'node:test';
-import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
-import { createMapboxHandler, type MapboxEvent, rules } from '../src/index.ts';
-import { createHttp2Transport, type UpstreamResponse } from '../src/upstream.ts';
+import { createMapboxHandler, type MapboxEvent } from '../src/index.ts';
+import { createHttp1Transport, createHttp2Transport } from '../src/upstream.ts';
 import type { LateSettingsMessage } from './fixtures/late-settings-server.ts';
+import { startRawHttp2Server } from './fixtures/raw-http2-server.ts';
 import type { SlowServerMessage } from './fixtures/slow-http2-server.ts';
+import {
+  handlerFor,
+  lengthOf,
+  rawHttp2,
+  requestTile,
+  respondLater,
+  respondOk,
+  stallEventLoop,
+  startRelay,
+  statusOf,
+} from './fixtures/upstream-helpers.ts';
 import {
   closeServer,
   ignore,
@@ -24,183 +34,6 @@ import {
   until,
   wait,
 } from './helpers.ts';
-
-type Transport = ReturnType<typeof createHttp2Transport>;
-type Route = 'pipe' | 'hold' | 'reset';
-
-const stallEventLoop = (milliseconds: number) =>
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, milliseconds);
-
-const rawHttp2 = async (
-  onStream: (stream: http2.ServerHttp2Stream, index: number) => void,
-  settings: http2.Settings = {},
-) => {
-  const counters = { streams: 0, sessions: 0, finished: 0 };
-  const listeners: { ping?: () => void } = {};
-  const sessions = new Set<http2.ServerHttp2Session>();
-  const sockets = new Map<number | undefined, net.Socket>();
-  const server = http2.createServer({ settings });
-  server.on('connection', (socket: net.Socket) => sockets.set(socket.remotePort, socket));
-  server.on('session', (session) => {
-    counters.sessions += 1;
-    sessions.add(session);
-    session
-      .on('error', ignore)
-      .on('ping', () => listeners.ping?.())
-      .on('close', () => sessions.delete(session));
-  });
-  server.on('stream', (stream) => {
-    counters.streams += 1;
-    stream.on('error', ignore).once('finish', () => {
-      counters.finished += 1;
-    });
-    onStream(stream as http2.ServerHttp2Stream, counters.streams);
-  });
-  const port = await listenOn(server);
-  return {
-    url: `http://127.0.0.1:${port}`,
-    port,
-    streams: () => counters.streams,
-    sessions: () => counters.sessions,
-    openSessions: () => sessions.size,
-    finished: () => counters.finished,
-    onPing: (listener: () => void) => {
-      listeners.ping = listener;
-    },
-    drop: (session: http2.Http2Session | undefined) => sockets.get(session?.socket.remotePort)?.end(),
-    close: () => {
-      sessions.forEach((session) => {
-        session.destroy();
-      });
-      return closeServer(server);
-    },
-  };
-};
-
-const respondOk = (stream: http2.ServerHttp2Stream) => {
-  stream.respond({ ':status': 200, 'content-type': 'application/x-protobuf' });
-  stream.end('ok');
-};
-
-const respondLater = (stream: http2.ServerHttp2Stream, delayMs: number, body: string | Buffer = 'ok') =>
-  setTimeout(() => {
-    if (stream.destroyed) return;
-    stream.respond({ ':status': 200, 'content-type': 'application/octet-stream' });
-    stream.end(body);
-  }, delayMs);
-
-const startRelay = async ({
-  targetPort = 0,
-  route = () => 'pipe',
-  bytesPerSecond,
-}: {
-  targetPort?: number;
-  route?: (index: number, http2: boolean) => Route;
-  bytesPerSecond?: number;
-}) => {
-  const state = { connections: 0, http2Attempts: 0, closed: 0 };
-  const silenced = new Set<number>();
-  const sockets = new Set<net.Socket>();
-  const forward = (index: number, client: net.Socket, first: Buffer) => {
-    const target = net.connect(targetPort, '127.0.0.1');
-    const queue: Buffer[] = [];
-    const deliver = (budget: number): void => {
-      const next = queue.shift();
-      if (next === undefined) return;
-      const piece = next.subarray(0, budget);
-      if (piece.length < next.length) queue.unshift(next.subarray(piece.length));
-      client.write(piece);
-      if (budget > piece.length) deliver(budget - piece.length);
-    };
-    const ticker = bytesPerSecond === undefined ? undefined : setInterval(() => deliver(bytesPerSecond / 100), 10);
-    sockets.add(target);
-    target
-      .on('error', ignore)
-      .on('close', () => client.destroy())
-      .on('data', (data: Buffer) => {
-        if (silenced.has(index)) return;
-        if (ticker === undefined) client.write(data);
-        else queue.push(data);
-      });
-    client
-      .on('close', () => {
-        clearInterval(ticker);
-        target.destroy();
-      })
-      .on('data', (data: Buffer) => {
-        if (!silenced.has(index)) target.write(data);
-      });
-    target.write(first);
-  };
-  const server = net.createServer((client) => {
-    state.connections += 1;
-    const index = state.connections;
-    sockets.add(client);
-    client
-      .on('error', ignore)
-      .on('close', () => {
-        state.closed += 1;
-      })
-      .once('data', (first: Buffer) => {
-        const http2Preface = first.toString('latin1').startsWith('PRI * HTTP/2.0');
-        if (http2Preface) state.http2Attempts += 1;
-        const decision = route(index, http2Preface);
-        if (decision === 'reset') client.resetAndDestroy();
-        if (decision === 'pipe') forward(index, client, first);
-      });
-  });
-  const port = await listenOn(server);
-  return {
-    port,
-    origin: `http://127.0.0.1:${port}`,
-    connections: () => state.connections,
-    http2Attempts: () => state.http2Attempts,
-    closed: () => state.closed,
-    silence: (index: number) => {
-      silenced.add(index);
-    },
-    close: () => {
-      sockets.forEach((socket) => {
-        socket.destroy();
-      });
-      return closeServer(server);
-    },
-  };
-};
-
-const requestTile = (
-  transport: Transport,
-  origin: string,
-  index: number,
-  signal: AbortSignal = AbortSignal.timeout(3_000),
-) => transport(new URL(`${origin}${tile(index)}`), { method: 'GET', headers: {}, signal });
-
-const statusOf = (pending: Promise<UpstreamResponse>) =>
-  pending.then(
-    (response) => response.status,
-    () => 0,
-  );
-
-const lengthOf = (pending: Promise<UpstreamResponse>) =>
-  pending.then(
-    async (response) => (await buffer(response.body)).length,
-    () => 0,
-  );
-
-const handlerFor = async (upstream: string, { timeoutMs = 2_000 }: { timeoutMs?: number } = {}) => {
-  const events: MapboxEvent[] = [];
-  const endpoint = createMapboxHandler({
-    accessToken: REAL_TOKEN,
-    upstream,
-    http2: true,
-    timeoutMs,
-    authorize: () => ({ id: 'alice' }),
-    allow: [rules.mapRendering()],
-    onEvent: (event) => events.push(event),
-  });
-  const server = await startServer(endpoint.middleware);
-  return { endpoint, events, server, url: (path: string) => `${server.url}${path}` };
-};
 
 describe('HTTP/2 streams', () => {
   it('retries when Mapbox closes a stream without responding, instead of hanging', async () => {
@@ -266,6 +99,77 @@ describe('HTTP/2 streams', () => {
     } finally {
       await server.close();
       await upstream.close();
+    }
+  });
+
+  (['cancel', 'fin'] as const).forEach((cut) => {
+    it(`fails at once when Mapbox ${cut === 'fin' ? 'drops the connection' : 'cancels the stream'} while the browser has paused reading`, async () => {
+      const raw = await startRawHttp2Server({ mode: 'cut', tls: false, bodyBytes: 600_000, cut });
+      const { port } = raw;
+      const { endpoint, events, server } = await handlerFor(`http://127.0.0.1:${port}`, { timeoutMs: 5_000 });
+      const started = performance.now();
+      try {
+        const response = await endpoint.handleRequest(new Request(`https://app.example.com${tile(1)}`));
+        const reader = response.body?.getReader();
+        await reader?.read();
+        await until(() => events.length === 1, 4_000).catch(ignore);
+        await reader?.cancel().catch(ignore);
+        const elapsed = performance.now() - started;
+        assert.equal(events[0]?.type, 'error');
+        assert.ok(elapsed < 2_000, `the browser waited ${Math.round(elapsed)} ms for a response that was gone`);
+        const failure = events[0]?.type === 'error' ? (events[0].error as Error) : undefined;
+        assert.match(
+          String((failure?.cause as Error | undefined)?.message),
+          cut === 'fin' ? /closed the connection mid-response/ : /stream reset with code 8/,
+        );
+      } finally {
+        await server.close();
+        await raw.close();
+      }
+    });
+  });
+
+  (['reset', 'goaway-error'] as const).forEach((ending) => {
+    it(`delivers a whole response that arrived before Mapbox ${ending === 'reset' ? 'reset the connection' : 'sent GOAWAY with an error'}, while the browser had paused reading`, async () => {
+      const raw = await startRawHttp2Server({ mode: 'close', tls: false, bodyBytes: 2_800_000, ending });
+      const { endpoint, events, server } = await handlerFor(`http://127.0.0.1:${raw.port}`, { timeoutMs: 5_000 });
+      try {
+        const response = await endpoint.handleRequest(new Request(`https://app.example.com${tile(1)}`));
+        await wait(500);
+        const received = await response.arrayBuffer().then(
+          (body) => body.byteLength,
+          () => -1,
+        );
+        await until(() => events.length === 1, 1_000).catch(ignore);
+        assert.deepEqual(
+          [response.status, received, events.map((event) => event.type)],
+          [200, 2_800_000, ['completed']],
+        );
+      } finally {
+        await server.close();
+        await raw.close();
+      }
+    });
+  });
+
+  it('refuses a response that lists its content encoding twice, which Node 22 and 24 would collapse into one', async () => {
+    const raw = await startRawHttp2Server({
+      mode: 'burst',
+      tls: false,
+      streams: 1,
+      bodyBytes: 100,
+      gzip: true,
+      extraHeaders: [['content-encoding', 'gzip']],
+    });
+    const { endpoint, server } = await handlerFor(`http://127.0.0.1:${raw.port}`);
+    try {
+      const response = await endpoint.handleRequest(
+        new Request(`https://app.example.com${tile(1)}`, { headers: { 'accept-encoding': 'gzip' } }),
+      );
+      assert.equal(response.status, 502);
+    } finally {
+      await server.close();
+      await raw.close();
     }
   });
 
@@ -522,7 +426,58 @@ describe('HTTP/2 streams', () => {
       );
       slow.stream?.end(Buffer.alloc(50_000, 2));
       assert.equal(await download, 100_000, 'the long download survived 1,200 cancellations around it');
-      assert.equal(upstream.sessions(), 3, 'a fresh connection every 500 cancellations');
+      assert.equal(upstream.sessions(), 7, 'no connection takes more than 200 cancellations');
+    } finally {
+      await server.close();
+      await upstream.close();
+    }
+  });
+
+  it('goes back to a connection once it is no longer too busy for its cancellation budget', async () => {
+    const mode = { hold: true };
+    const held: http2.ServerHttp2Stream[] = [];
+    const served = new Map<unknown, number>();
+    const answer = (stream: http2.ServerHttp2Stream) => {
+      if (stream.closed || stream.destroyed) return;
+      stream.respond({ ':status': 200, 'content-type': 'application/x-protobuf' });
+      stream.end('ok');
+    };
+    const upstream = await rawHttp2((stream) => {
+      served.set(stream.session, (served.get(stream.session) ?? 0) + 1);
+      if (mode.hold) held.push(stream);
+      else answer(stream);
+    });
+    const { endpoint, server } = await handlerFor(upstream.url);
+    const get = (index: number, signal?: AbortSignal) =>
+      endpoint.handleRequest(new Request(`https://app.example.com${tile(index)}`, signal ? { signal } : {}));
+    try {
+      await sequence([0, 1], async (wave) => {
+        const before = upstream.streams();
+        const controllers = Array.from({ length: 75 }, () => new AbortController());
+        const pending = controllers.map((controller, index) =>
+          get(wave * 75 + index + 1, controller.signal).catch(ignore),
+        );
+        await until(() => upstream.streams() === before + 75);
+        controllers.forEach((controller) => {
+          controller.abort();
+        });
+        await Promise.all(pending);
+      });
+      const burst = Array.from({ length: 60 }, (_unused, index) => get(200 + index));
+      await until(() => upstream.streams() === 210);
+      assert.equal(upstream.sessions(), 2, 'the burst needed a second connection');
+      mode.hold = false;
+      held.splice(0).forEach(answer);
+      await Promise.all(burst);
+      const [first] = served.keys();
+      const before = served.get(first) ?? 0;
+      await sequence(
+        Array.from({ length: 20 }, (_unused, index) => index),
+        async (index) => {
+          await (await get(300 + index)).arrayBuffer();
+        },
+      );
+      assert.ok((served.get(first) ?? 0) > before, 'the first connection is used again');
     } finally {
       await server.close();
       await upstream.close();
@@ -571,216 +526,6 @@ describe('HTTP/2 streams', () => {
     } finally {
       controller.abort();
       await server.close();
-      await upstream.close();
-    }
-  });
-});
-
-describe('HTTP/2 health checks', () => {
-  it('drops a connection that goes silent mid-session and retries on a fresh one, well within timeoutMs', async () => {
-    const upstream = await rawHttp2(respondOk);
-    const relay = await startRelay({ targetPort: upstream.port });
-    const { server, url } = await handlerFor(relay.origin, { timeoutMs: 1_200 });
-    try {
-      assert.equal((await fetch(url(tile(1)))).status, 200);
-      relay.silence(1);
-      const response = await fetch(url(tile(2)));
-      assert.deepEqual([response.status, await response.text()], [200, 'ok']);
-      assert.equal(relay.connections(), 2);
-    } finally {
-      await server.close();
-      await relay.close();
-      await upstream.close();
-    }
-  });
-
-  it("keeps probing a waiting request's connection after its ping was answered, until Mapbox answers", async () => {
-    const upstream = await rawHttp2((stream, index) => {
-      if (index !== 2) respondOk(stream);
-    });
-    const relay = await startRelay({ targetPort: upstream.port });
-    const { server, url } = await handlerFor(relay.origin, { timeoutMs: 1_600 });
-    try {
-      assert.equal((await fetch(url(tile(1)))).status, 200);
-      upstream.onPing(() => setTimeout(() => relay.silence(1), 30));
-      const response = await fetch(url(tile(2)));
-      assert.deepEqual([response.status, await response.text()], [200, 'ok']);
-      assert.equal(relay.connections(), 2);
-    } finally {
-      await server.close();
-      await relay.close();
-      await upstream.close();
-    }
-  });
-
-  it('postpones, rather than skips, a probe that finds the connection has just answered a ping', async () => {
-    const upstream = await rawHttp2((stream, index) => respondLater(stream, index === 1 ? 150 : 300));
-    const relay = await startRelay({ targetPort: upstream.port });
-    const transport = createHttp2Transport({ healthCheckMs: 100, connectTimeoutMs: 5_000 });
-    try {
-      const first = statusOf(requestTile(transport, relay.origin, 1));
-      await wait(50);
-      const second = statusOf(requestTile(transport, relay.origin, 2, AbortSignal.timeout(1_500)));
-      assert.equal(await first, 200);
-      relay.silence(1);
-      assert.equal(await second, 200);
-      assert.equal(relay.connections(), 2);
-    } finally {
-      await relay.close();
-      await upstream.close();
-    }
-  });
-
-  it('checks a connection when a request on it is cancelled before Mapbox answers', async () => {
-    const upstream = await rawHttp2(respondOk);
-    const relay = await startRelay({ targetPort: upstream.port });
-    const transport = createHttp2Transport({ healthCheckMs: 100, connectTimeoutMs: 5_000 });
-    try {
-      assert.equal(await statusOf(requestTile(transport, relay.origin, 1)), 200);
-      relay.silence(1);
-      const controller = new AbortController();
-      const cancelled = statusOf(requestTile(transport, relay.origin, 2, controller.signal));
-      await wait(20);
-      controller.abort();
-      await cancelled;
-      await until(() => relay.closed() === 1, 1_000);
-    } finally {
-      await relay.close();
-      await upstream.close();
-    }
-  });
-
-  it('stops probing a connection once the request waiting on it is cancelled', async () => {
-    const pings = { received: 0 };
-    const upstream = await rawHttp2((stream, index) => {
-      if (index === 1) respondOk(stream);
-    });
-    const transport = createHttp2Transport({ healthCheckMs: 100, connectTimeoutMs: 5_000 });
-    try {
-      assert.equal(await statusOf(requestTile(transport, upstream.url, 1)), 200);
-      upstream.onPing(() => {
-        pings.received += 1;
-      });
-      const controller = new AbortController();
-      const cancelled = statusOf(requestTile(transport, upstream.url, 2, controller.signal));
-      await until(() => upstream.streams() === 2);
-      controller.abort();
-      await cancelled;
-      await wait(50);
-      const afterCancel = pings.received;
-      await wait(400);
-      assert.equal(pings.received, afterCancel, 'no pings once nothing waits on the connection');
-    } finally {
-      await upstream.close();
-    }
-  });
-
-  it('stops probing a connection when a request cannot even be sent on it', async () => {
-    const pings = { received: 0 };
-    const upstream = await rawHttp2(respondOk);
-    const transport = createHttp2Transport({ healthCheckMs: 100, connectTimeoutMs: 5_000 });
-    try {
-      assert.equal(await statusOf(requestTile(transport, upstream.url, 1)), 200);
-      upstream.onPing(() => {
-        pings.received += 1;
-      });
-      const refused = transport(new URL(`${upstream.url}${tile(2)}`), {
-        method: 'GET',
-        headers: { connection: 'close' },
-        signal: AbortSignal.timeout(1_000),
-      });
-      await statusOf(refused);
-      await wait(400);
-      assert.equal(pings.received, 0, 'no probe outlived the refused request');
-    } finally {
-      await upstream.close();
-    }
-  });
-
-  it('keeps a busy connection whose ping reply is queued behind data on a slow link', async () => {
-    const upstream = await rawHttp2((stream, index) => {
-      if (index === 2) return void respondLater(stream, 200, Buffer.alloc(1_000, 2));
-      stream.respond({ ':status': 200, 'content-type': 'application/octet-stream' });
-      stream.end(Buffer.alloc(60_000, 1));
-    });
-    const relay = await startRelay({ targetPort: upstream.port, bytesPerSecond: 100_000 });
-    const transport = createHttp2Transport({ healthCheckMs: 100, connectTimeoutMs: 5_000 });
-    try {
-      const streamed = lengthOf(requestTile(transport, relay.origin, 1));
-      await until(() => upstream.streams() === 1);
-      const waited = lengthOf(requestTile(transport, relay.origin, 2));
-      assert.deepEqual(await Promise.all([streamed, waited]), [60_000, 1_000]);
-      assert.equal(upstream.sessions(), 1, 'the busy connection was kept');
-    } finally {
-      await relay.close();
-      await upstream.close();
-    }
-  });
-
-  it('does not count an event-loop stall against a health-check ping that has not been sent yet', async () => {
-    const upstream = await rawHttp2((stream, index) => {
-      if (index === 2) return void respondLater(stream, 600, Buffer.alloc(20_000, 2));
-      stream.respond({ ':status': 200, 'content-type': 'application/octet-stream', 'content-length': '20000' });
-      stream.write(Buffer.alloc(10_000, 1));
-      setTimeout(() => stream.end(Buffer.alloc(10_000, 1)), 800);
-    });
-    const transport = createHttp2Transport({ healthCheckMs: 200, connectTimeoutMs: 5_000 });
-    try {
-      const streaming = lengthOf(requestTile(transport, upstream.url, 1));
-      await until(() => upstream.streams() === 1);
-      const waiting = lengthOf(requestTile(transport, upstream.url, 2));
-      setTimeout(() => stallEventLoop(300), 200);
-      assert.deepEqual(await Promise.all([streaming, waiting]), [20_000, 20_000]);
-      assert.equal(upstream.sessions(), 1, 'the healthy connection was kept');
-    } finally {
-      await upstream.close();
-    }
-  });
-
-  it('pings a connection at most once per health-check interval, however many requests wait on it', async () => {
-    const pingTimes: number[] = [];
-    const upstream = await rawHttp2((stream) => respondLater(stream, 300));
-    const transport = createHttp2Transport({ healthCheckMs: 100, connectTimeoutMs: 5_000 });
-    const fetchText = (index: number) =>
-      requestTile(transport, upstream.url, index).then((response) => buffer(response.body).then(String));
-    try {
-      await fetchText(0);
-      upstream.onPing(() => pingTimes.push(performance.now()));
-      const started = Array.from({ length: 20 }, (_unused, index) => wait(index * 10).then(() => fetchText(index + 1)));
-      assert.deepEqual(await Promise.all(started), Array(20).fill('ok'));
-      const gaps = pingTimes.slice(1).map((time, index) => Math.round(time - (pingTimes[index] ?? 0)));
-      assert.ok(pingTimes.length >= 1, 'the waiting requests were checked');
-      assert.ok(
-        gaps.every((gap) => gap >= 80),
-        `${pingTimes.length} pings for 20 waiting requests, ${gaps.join(', ')} ms apart`,
-      );
-    } finally {
-      await upstream.close();
-    }
-  });
-
-  it('pings a connection at most once per health-check interval as requests are cancelled before Mapbox answers', async () => {
-    const pings = { received: 0 };
-    const upstream = await rawHttp2((stream, index) => (index === 1 ? respondOk(stream) : respondLater(stream, 1_000)));
-    const transport = createHttp2Transport({ healthCheckMs: 500, connectTimeoutMs: 5_000 });
-    try {
-      assert.equal(await statusOf(requestTile(transport, upstream.url, 0)), 200);
-      upstream.onPing(() => {
-        pings.received += 1;
-      });
-      await sequence(
-        Array.from({ length: 20 }, (_unused, index) => index + 1),
-        async (index) => {
-          const controller = new AbortController();
-          const cancelled = statusOf(requestTile(transport, upstream.url, index, controller.signal));
-          await until(() => upstream.streams() === index + 1);
-          controller.abort();
-          await cancelled;
-        },
-      );
-      assert.ok(pings.received >= 1, 'the cancellations prompted a check');
-      assert.ok(pings.received <= 2, `${pings.received} pings for 20 cancellations`);
-    } finally {
       await upstream.close();
     }
   });
@@ -948,188 +693,171 @@ describe('HTTP/2 connection setup', () => {
   });
 });
 
-describe('HTTP/2 connections and process exit', () => {
-  const runChild = async (script: string) => {
-    const child = spawn(process.execPath, ['--dns-result-order=ipv6first', '--input-type=module', '--eval', script], {
-      stdio: ['ignore', 'pipe', 'inherit'],
-      env: {
-        ...process.env,
-        NODE_EXTRA_CA_CERTS: fileURLToPath(new URL('./fixtures/localhost-cert.pem', import.meta.url)),
-      },
+describe('HTTP/1.1 fallback', () => {
+  it('retries once on a fresh connection when a reused keep-alive connection was already closed', async () => {
+    const served = new WeakMap<object, number>();
+    const opened = { connections: 0 };
+    const server = await startServer((incoming, response) => {
+      const count = (served.get(incoming.socket) ?? 0) + 1;
+      served.set(incoming.socket, count);
+      if (count > 1) incoming.socket.destroy();
+      else response.end('ok');
     });
-    const output: Buffer[] = [];
-    const answered = { at: Number.POSITIVE_INFINITY };
-    child.stdout.on('data', (chunk: Buffer) => {
-      answered.at = Math.min(answered.at, performance.now());
-      output.push(chunk);
+    const transport = createHttp1Transport();
+    const read = async (index: number) => {
+      const response = await transport(new URL(`${server.url}/v4/x/${index}.mvt`), {
+        method: 'GET',
+        headers: {},
+        signal: AbortSignal.timeout(2_000),
+      });
+      return `${response.status} ${(await buffer(response.body)).toString()}`;
+    };
+    const countConnection = () => {
+      opened.connections += 1;
+    };
+    diagnostics.subscribe('net.client.socket', countConnection);
+    try {
+      assert.deepEqual(await sequence([1, 2, 3], read), ['200 ok', '200 ok', '200 ok']);
+      assert.equal(opened.connections, 3);
+    } finally {
+      diagnostics.unsubscribe('net.client.socket', countConnection);
+      await server.close();
+    }
+  });
+
+  it('keeps retrying past every keep-alive connection the server already closed', async () => {
+    const served = new WeakMap<object, number>();
+    const server = await startServer((incoming, response) => {
+      const count = (served.get(incoming.socket) ?? 0) + 1;
+      served.set(incoming.socket, count);
+      if (count > 1) incoming.socket.destroy();
+      else response.end('ok');
     });
-    const deadline = setTimeout(() => child.kill(), 10_000);
-    const code = await new Promise((resolve) => child.once('exit', resolve));
-    clearTimeout(deadline);
-    return { code, output: Buffer.concat(output).toString(), seconds: (performance.now() - answered.at) / 1000 };
-  };
-  const childPrelude = (fixture: string, workerData: unknown) => `
-    import { Worker } from 'node:worker_threads';
-    import { createMapboxHandler } from ${JSON.stringify(new URL('../src/index.ts', import.meta.url).href)};
-    const server = new Worker(new URL(${JSON.stringify(new URL(`./fixtures/${fixture}`, import.meta.url).href)}), {
-      workerData: ${JSON.stringify(workerData)},
-      execArgv: [],
+    const transport = createHttp1Transport();
+    const read = async (index: number) => {
+      const response = await transport(new URL(`${server.url}/v4/x/${index}.mvt`), {
+        method: 'GET',
+        headers: {},
+        signal: AbortSignal.timeout(2_000),
+      });
+      return `${response.status} ${(await buffer(response.body)).toString()}`;
+    };
+    try {
+      assert.deepEqual(await Promise.all([read(1), read(2), read(3)]), ['200 ok', '200 ok', '200 ok']);
+      assert.equal(await read(4), '200 ok', 'three stale connections in a row');
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('never sends a request again once its response had started, even if the reused connection then drops', async () => {
+    const served = new WeakMap<object, number>();
+    const paths: string[] = [];
+    const server = await startServer((incoming, response) => {
+      paths.push(incoming.url ?? '');
+      const count = (served.get(incoming.socket) ?? 0) + 1;
+      served.set(incoming.socket, count);
+      if (count === 1) response.end('ok');
+      else {
+        response.writeHead(200, { 'content-length': '100' });
+        response.write('partial');
+        setTimeout(() => incoming.socket.resetAndDestroy(), 20);
+      }
     });
-    const port = await new Promise((resolve) => server.on('message', (message) => message.type === 'listening' && resolve(message.port)));
-    server.unref();
-    const handler = (upstream, timeoutMs) => createMapboxHandler({
-      accessToken: 'pk.eyJ1IjoicmVhbCJ9.signature',
-      upstream,
-      http2: true,
-      timeoutMs,
+    const transport = createHttp1Transport();
+    const send = (index: number) =>
+      transport(new URL(`${server.url}/v4/x/${index}.mvt`), {
+        method: 'GET',
+        headers: {},
+        signal: AbortSignal.timeout(2_000),
+      });
+    try {
+      assert.equal((await buffer((await send(1)).body)).toString(), 'ok');
+      await assert.rejects(buffer((await send(2)).body));
+      await wait(200);
+      assert.deepEqual(paths, ['/v4/x/1.mvt', '/v4/x/2.mvt']);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('reports a body without a length that a connection reset cut short as an error, not complete', async () => {
+    const upstream = net.createServer((socket) => {
+      socket.on('error', ignore).once('data', () => {
+        socket.write('HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n');
+        socket.write(Buffer.alloc(50_000, 1), () => setTimeout(() => socket.resetAndDestroy(), 50));
+      });
+    });
+    const port = await listenOn(upstream);
+    const events: MapboxEvent[] = [];
+    const endpoint = createMapboxHandler({
+      accessToken: REAL_TOKEN,
+      upstream: `http://127.0.0.1:${port}`,
+      http2: false,
       authorize: () => true,
       allow: ['/v4/**'],
       requireSku: false,
+      onEvent: (event) => events.push(event),
     });
-    const tileRequest = (signal) => new Request('https://app.example.com/mapbox/v4/x/1/1/1.mvt', { signal });
-  `;
-
-  [false, true].forEach((tls) => {
-    it(`keeps the process alive for a pending request, and lets it exit while the connection idles (${tls ? 'TLS' : 'h2c'} to a dual-stack name)`, async () => {
-      const result = await runChild(`${childPrelude('slow-http2-server.ts', { delayMs: 300, tls })}
-        const response = await handler('${tls ? 'https' : 'http'}://localhost:' + port, 15_000).handleRequest(tileRequest());
-        process.stdout.write(await response.text());
-      `);
-      assert.deepEqual([result.code, result.output], [0, 'ok'], 'the pending request kept the process alive');
-      assert.ok(result.seconds < 2, `the idle connection kept the process alive for ${result.seconds.toFixed(1)} s`);
-    });
+    try {
+      const response = await endpoint.handleRequest(new Request('https://app.example.com/mapbox/v4/x/1/1/1.mvt'));
+      await response.arrayBuffer().catch(ignore);
+      await until(() => events.length === 1);
+      assert.equal(events[0]?.type, 'error');
+    } finally {
+      await closeServer(upstream);
+    }
   });
 
-  const slowHandshake = (scenario: string) => `
-    import { readFileSync } from 'node:fs';
-    import http2 from 'node:http2';
-    import net from 'node:net';
-    import { createHttp2Transport } from ${JSON.stringify(new URL('../src/upstream.ts', import.meta.url).href)};
-    const fixture = (name) => readFileSync(new URL(name, ${JSON.stringify(new URL('./fixtures/', import.meta.url).href)}));
-    const delayedRelay = async (delayMs) => {
-      const server = http2.createSecureServer({ key: fixture('localhost-key.pem'), cert: fixture('localhost-cert.pem') });
-      server.on('stream', (stream) => stream.respond({ ':status': 200 }) || stream.end('ok'));
-      await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-      const counted = { connections: 0 };
-      const relay = net.createServer((client) => {
-        counted.connections += 1;
-        const target = net.connect(server.address().port, '127.0.0.1');
-        client.on('error', () => target.destroy());
-        target.on('error', () => client.destroy());
-        setTimeout(() => client.pipe(target).pipe(client), delayMs);
+  it('keeps a sized HTTP/1.1 response that fully arrived before the connection was reset', async () => {
+    const upstream = net.createServer((socket) => {
+      socket.on('error', ignore).once('data', () => {
+        socket.write('HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 60000\r\n\r\n');
+        socket.write(Buffer.alloc(60_000, 1), () => setTimeout(() => socket.resetAndDestroy(), 100));
       });
-      await new Promise((resolve) => relay.listen(0, '127.0.0.1', resolve));
-      return { url: new URL('https://localhost:' + relay.address().port + '/v4/x/1/1/1.mvt'), connections: () => counted.connections };
-    };
-    const wait = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
-    const fetchText = async (transport, url, signal) => {
-      const response = await transport(url, { method: 'GET', headers: {}, signal });
-      const chunks = [];
-      for await (const chunk of response.body) chunks.push(chunk);
-      return response.status + ' ' + Buffer.concat(chunks).toString();
-    };
-    const cancelled = (transport, url, milliseconds) =>
-      fetchText(transport, url, AbortSignal.timeout(milliseconds)).catch(() => 'cancelled');
-    process.stdout.write(JSON.stringify(await (async () => { ${scenario} })()));
-    process.exit(0);
-  `;
-  const handshakeOutcome = async (scenario: string) => {
-    const result = await runChild(slowHandshake(scenario));
-    assert.equal(result.code, 0);
-    return JSON.parse(result.output) as unknown;
-  };
-
-  it('reuses a connection still opening when a new request arrives within its grace period', async () => {
-    const outcome = await handshakeOutcome(`
-      const relay = await delayedRelay(600);
-      const transport = createHttp2Transport({ healthCheckMs: 200, connectTimeoutMs: 5_000 });
-      await cancelled(transport, relay.url, 50);
-      await wait(20);
-      return [await fetchText(transport, relay.url, AbortSignal.timeout(5_000)), relay.connections()];
-    `);
-    assert.deepEqual(outcome, ['200 ok', 1]);
-  });
-
-  it('keeps a connection that finished opening during its grace period', async () => {
-    const outcome = await handshakeOutcome(`
-      const relay = await delayedRelay(100);
-      const transport = createHttp2Transport({ healthCheckMs: 400, connectTimeoutMs: 5_000 });
-      await cancelled(transport, relay.url, 50);
-      await wait(10);
-      const first = await fetchText(transport, relay.url, AbortSignal.timeout(5_000));
-      await wait(600);
-      return [first, await fetchText(transport, relay.url, AbortSignal.timeout(5_000)), relay.connections()];
-    `);
-    assert.deepEqual(outcome, ['200 ok', '200 ok', 1]);
-  });
-
-  it('restarts the grace period each time a connection still opening goes idle', async () => {
-    const outcome = await handshakeOutcome(`
-      const relay = await delayedRelay(1_200);
-      const transport = createHttp2Transport({ healthCheckMs: 400, connectTimeoutMs: 5_000 });
-      const first = cancelled(transport, relay.url, 50);
-      await wait(60);
-      await cancelled(transport, relay.url, 340);
-      await first;
-      await wait(100);
-      return [await fetchText(transport, relay.url, AbortSignal.timeout(5_000)), relay.connections()];
-    `);
-    assert.deepEqual(outcome, ['200 ok', 1]);
-  });
-
-  it('counts only requests that reached Mapbox toward the cancellation limit', async () => {
-    const outcome = await handshakeOutcome(`
-      const relay = await delayedRelay(800);
-      const transport = createHttp2Transport({ healthCheckMs: 3_750, connectTimeoutMs: 5_000 });
-      await [1, 2, 3, 4, 5].reduce(
-        (previous) => previous.then(() => Promise.all(Array.from({ length: 100 }, () => cancelled(transport, relay.url, 50)))),
-        Promise.resolve(),
-      );
-      return [await fetchText(transport, relay.url, AbortSignal.timeout(5_000)), relay.connections()];
-    `);
-    assert.deepEqual(outcome, ['200 ok', 1], '500 requests cancelled before the connection opened');
-  });
-
-  [
-    ['times out', 500, 'undefined', '504'],
-    ['is cancelled', 15_000, 'AbortSignal.timeout(200)', '499'],
-  ].forEach(([outcome, timeoutMs, signal, status]) => {
-    it(`lets the process exit when a request ${outcome} while a TCP connection to Mapbox is still unanswered`, async (context) => {
-      const unanswered = await new Promise<boolean>((resolve) => {
-        const probe = net.connect(443, '192.0.2.1').once('error', () => resolve(false));
-        setTimeout(() => {
-          resolve(probe.connecting);
-          probe.destroy();
-        }, 300);
+    });
+    const port = await listenOn(upstream);
+    try {
+      const response = await createHttp1Transport()(new URL(`http://127.0.0.1:${port}/v4/x/1.mvt`), {
+        method: 'GET',
+        headers: {},
+        signal: AbortSignal.timeout(5_000),
       });
-      if (!unanswered) return context.skip('this network refuses 192.0.2.1 at once instead of leaving it unanswered');
-      const result = await runChild(`${childPrelude('silent-server.ts', {})}
-        const response = await handler('https://192.0.2.1', ${timeoutMs}).handleRequest(tileRequest(${signal}));
-        process.stdout.write(String(response.status));
-      `);
-      assert.deepEqual([result.code, result.output], [0, status]);
-      assert.ok(
-        result.seconds < 2,
-        `the unanswered connection kept the process alive for ${result.seconds.toFixed(1)} s`,
+      await wait(300);
+      const received = await buffer(response.body).then(
+        (body) => body.length,
+        () => -1,
       );
-    });
+      assert.deepEqual([received, response.complete()], [60_000, true]);
+    } finally {
+      await closeServer(upstream);
+    }
   });
 
-  ['127.0.0.1', 'localhost'].forEach((host) => {
-    it(`lets the process exit when a cancelled request leaves a TLS handshake to ${host} hanging`, async () => {
-      const result = await runChild(`${childPrelude('silent-server.ts', {})}
-        const controller = new AbortController();
-        setTimeout(() => controller.abort(), 200);
-        const response = await handler('https://${host}:' + port, 15_000).handleRequest(tileRequest(controller.signal));
-        process.stdout.write(String(response.status));
-      `);
-      assert.deepEqual([result.code, result.output], [0, '499']);
-      assert.ok(result.seconds < 2, `the hanging handshake kept the process alive for ${result.seconds.toFixed(1)} s`);
-    });
+  it('fails at once, without trying HTTP/1.1, when Mapbox cannot be reached at all', async () => {
+    const vacant = await rawHttp2(ignore);
+    await vacant.close();
+    const opened = { connections: 0 };
+    const countConnection = () => {
+      opened.connections += 1;
+    };
+    diagnostics.subscribe('net.client.socket', countConnection);
+    const transport = createHttp2Transport({ healthCheckMs: 1_000, connectTimeoutMs: 2_000 });
+    try {
+      await assert.rejects(
+        transport(new URL(`http://127.0.0.1:${vacant.port}/v4/x/1/1/1.mvt`), {
+          method: 'GET',
+          headers: {},
+          signal: AbortSignal.timeout(2_000),
+        }),
+        { code: 'ECONNREFUSED' },
+      );
+      assert.equal(opened.connections, 1);
+    } finally {
+      diagnostics.unsubscribe('net.client.socket', countConnection);
+    }
   });
-});
 
-describe('HTTP/1.1 fallback', () => {
   it('falls back to HTTP/1.1 when Mapbox does not speak HTTP/2', async () => {
     const mock = await startMockMapbox();
     const { server, url } = await handlerFor(mock.url);

@@ -1,8 +1,18 @@
+import http from 'node:http';
+import https from 'node:https';
 import { finished, pipeline, type Readable, Transform } from 'node:stream';
+import { types } from 'node:util';
 import { upstreamHeaders } from './headers.ts';
 import { isBlockedPath, isMapSessionPath, isSkuTilePath, isValidSku, parseTarget, type Target } from './paths.ts';
 import { type ByteRange, parseRange, widenRange } from './range.ts';
-import { createRedactor, streamBufferBytes } from './redact.ts';
+import {
+  createRedactor,
+  OversizedBodyError,
+  streamBufferBytes,
+  TokenInBodyError,
+  TrailingDataError,
+  UnproductiveBodyError,
+} from './redact.ts';
 import { planResponse, type ResponsePlan } from './response.ts';
 import { compileRules } from './rules.ts';
 import {
@@ -16,6 +26,7 @@ import {
   trimTrailingSlashes,
   withoutParameters,
 } from './shared.ts';
+import { isTileJsonPath } from './tilejson.ts';
 import {
   type AuthorizedRequestInfo,
   type Awaitable,
@@ -37,6 +48,8 @@ interface CoreRequest {
   context: unknown;
   signal: AbortSignal;
   uncompressed: boolean;
+  queuedForBrowser?: (() => number) | undefined;
+  answeredElsewhere?: (() => boolean) | undefined;
 }
 
 export interface CoreResponse {
@@ -78,6 +91,14 @@ class Outcome extends Error {
   }
 }
 
+const isOutcome = (value: unknown): value is Outcome => {
+  try {
+    return value instanceof Outcome;
+  } catch {
+    return false;
+  }
+};
+
 const whileConnected = <Value>(signal: AbortSignal, work: () => Awaitable<Value>, onCancel: () => Outcome) =>
   new Promise<Value>((resolve, reject) => {
     const cancel = () => reject(onCancel());
@@ -89,33 +110,98 @@ const whileConnected = <Value>(signal: AbortSignal, work: () => Awaitable<Value>
       .then(resolve, reject);
   });
 
+const maximumScrubDepth = 8;
+const maximumCopiedItems = 100;
+const maximumCopiedObjects = 1_000;
+const browserIdleAllowance = 4;
+const outflowChecksPerTimeout = 4;
+const headerSafe = /^[\x20-\x7e]*$/;
+const nestedErrorFields: readonly PropertyKey[] = ['cause', 'errors'];
+
+const isPrimitive = (value: unknown) =>
+  value === null || ['string', 'number', 'boolean', 'bigint', 'undefined'].includes(typeof value);
+
+const readField = (source: object, key: PropertyKey): unknown => {
+  try {
+    return Reflect.get(source, key);
+  } catch {
+    return undefined;
+  }
+};
+
 const hasRepeatedParameters = (query: URLSearchParams) => new Set(query.keys()).size !== [...query.keys()].length;
+
+const hasBracketedNames = (query: URLSearchParams) => [...query.keys()].some((name) => /[[\]]/.test(name));
+
+const maximumParameters = 200;
+
+const misreadPair = /^\?|(?:\]|%5d)=/i;
+
+const hasMisreadPairs = (search: string) => search.split('&').some((pair) => misreadPair.test(pair));
+
+const errorPrototypes: readonly unknown[] = [
+  Error,
+  TypeError,
+  RangeError,
+  SyntaxError,
+  ReferenceError,
+  EvalError,
+  URIError,
+  AggregateError,
+  DOMException,
+  OversizedBodyError,
+  TokenInBodyError,
+  TrailingDataError,
+  UnproductiveBodyError,
+].map((type) => type.prototype);
+
+const knownErrorPrototype = (value: object): object => {
+  const prototype: unknown = Object.getPrototypeOf(value);
+  if (prototype === null || typeof prototype !== 'object') return Error.prototype;
+  return errorPrototypes.includes(prototype) ? prototype : knownErrorPrototype(prototype);
+};
 
 const allowlistFields = (rule: string | null | undefined) =>
   rule === undefined ? {} : { rule, allowlisted: rule !== null };
 
+const refused = (error: unknown) =>
+  error instanceof OversizedBodyError ||
+  error instanceof TokenInBodyError ||
+  error instanceof TrailingDataError ||
+  error instanceof UnproductiveBodyError ||
+  (error as { code?: unknown } | undefined)?.code === 'Z_DATA_ERROR';
+
+type Outflow = 'taking' | 'stopped' | 'caught-up';
+
 const stallWatch = (timeoutMs: number, onStall: () => void) => {
-  const watch: { lastProgress: number; cancel: () => void } = {
+  const watch: { lastProgress: number; cancel: () => void; outflow: () => Outflow } = {
     lastProgress: performance.now(),
     cancel: () => undefined,
+    outflow: () => 'caught-up',
   };
   const arm = (delayMs: number): void => {
     watch.cancel = afterPendingInput(
       delayMs,
       () => {
         const quiet = performance.now() - watch.lastProgress;
-        if (quiet >= timeoutMs) onStall();
-        else arm(timeoutMs - quiet);
+        const browser = watch.outflow();
+        if (browser === 'stopped') return onStall();
+        if (quiet < timeoutMs) return arm(Math.min(timeoutMs - quiet, timeoutMs / outflowChecksPerTimeout));
+        if (browser === 'caught-up') return onStall();
+        arm(timeoutMs / outflowChecksPerTimeout);
       },
       { keepAlive: true },
     );
   };
-  arm(timeoutMs);
+  arm(timeoutMs / outflowChecksPerTimeout);
   return {
     touch: () => {
       watch.lastProgress = performance.now();
     },
     stop: () => watch.cancel(),
+    watchOutflow: (outflow: () => Outflow) => {
+      watch.outflow = outflow;
+    },
   };
 };
 
@@ -126,13 +212,24 @@ export const streamBody = (
     signal: AbortSignal;
     stalledSignal: AbortSignal;
     onProgress: () => void;
-    finish: (bytes: number, error: unknown, committed: boolean) => void;
+    watchOutflow: (outflow: () => Outflow) => void;
+    queuedForBrowser?: (() => number) | undefined;
+    browserIdleAllowanceMs: number;
+    finish: (bytes: number, error: unknown, committed: boolean, browserStopped: boolean) => void;
   },
 ): { body: Readable; streaming: Promise<boolean> } => {
   const { body: source } = upstream;
-  const tally: { settled: boolean; committed: boolean; received: number; sent: number; error?: unknown } = {
+  const tally: {
+    settled: boolean;
+    committed: boolean;
+    browserStopped: boolean;
+    received: number;
+    sent: number;
+    error?: unknown;
+  } = {
     settled: false,
     committed: false,
+    browserStopped: false,
     received: 0,
     sent: 0,
   };
@@ -143,14 +240,23 @@ export const streamBody = (
     start.resolve(true);
   };
   const cancel = () => counter.destroy();
-  const stall = () => counter.destroy(new Error('No progress for timeoutMs'));
+  const owedToBrowser = (queued: number) =>
+    counter.readableLength > 0 || queued > 0 || (counter.writableFinished && !counter.readableEnded);
+  const stall = () => {
+    tally.browserStopped = owedToBrowser(options.queuedForBrowser?.() ?? 0);
+    counter.destroy(
+      tally.browserStopped
+        ? new DOMException('The browser stopped reading for timeoutMs', 'AbortError')
+        : new Error('No progress for timeoutMs'),
+    );
+  };
   const settle = () => {
     if (tally.settled) return;
     tally.settled = true;
     start.resolve(false);
     options.signal.removeEventListener('abort', cancel);
     options.stalledSignal.removeEventListener('abort', stall);
-    options.finish(tally.sent, tally.error, tally.committed);
+    options.finish(tally.sent - counter.readableLength, tally.error, tally.committed, tally.browserStopped);
   };
   const cancelUnfinished = () => {
     if (!source.readableEnded && !source.destroyed) upstream.cancel();
@@ -190,6 +296,16 @@ export const streamBody = (
       if (!counter.readableEnded) tally.error ??= new Error('Response closed before it finished');
       settle();
     });
+  const outflow = { taken: 0, queued: options.queuedForBrowser?.() ?? 0, movedAt: performance.now() };
+  options.watchOutflow(() => {
+    const taken = tally.sent - counter.readableLength;
+    const queued = options.queuedForBrowser?.() ?? 0;
+    const caughtUp = !owedToBrowser(queued);
+    const moved = taken > outflow.taken || queued < outflow.queued;
+    Object.assign(outflow, { taken, queued, movedAt: moved ? performance.now() : outflow.movedAt });
+    if (caughtUp) return 'caught-up';
+    return performance.now() - outflow.movedAt < options.browserIdleAllowanceMs ? 'taking' : 'stopped';
+  });
   pipeline([progress, ...plan.transforms(), counter], () => undefined);
   finished(source, (error) => {
     if (error || !source.readableEnded) progress.destroy(error ?? new Error('Mapbox ended the response early'));
@@ -215,8 +331,33 @@ const resolveOptions = <Principal>(options: MapboxHandlerOptions<Principal>) => 
   if (!['https:', 'http:'].includes(upstream.protocol) || upstream.search || upstream.hash) {
     invalid('`upstream` must be an http(s) URL without a query or hash');
   }
+  if (upstream.protocol === 'http:' && /(?:^|\.)mapbox\.(?:com|cn)\.?$/i.test(upstream.hostname)) {
+    invalid("`upstream` must use https for Mapbox's own hosts, or the token would be sent in cleartext");
+  }
+  if (upstream.username || upstream.password) {
+    invalid('`upstream` must not contain credentials; give an `agent` to reach a gateway that needs them');
+  }
+  const refererUrl = typeof options.referer === 'string' ? URL.parse(options.referer) : null;
+  const webReferer = refererUrl !== null && ['http:', 'https:'].includes(refererUrl.protocol);
+  if (options.referer !== undefined && !(webReferer && headerSafe.test(String(options.referer)))) {
+    invalid('`referer` must be a URL string without control characters');
+  }
+  if (options.onEvent !== undefined && typeof options.onEvent !== 'function') invalid('`onEvent` must be a function');
+  if (![options.requireSku, options.http2].every((flag) => flag === undefined || typeof flag === 'boolean')) {
+    invalid('`requireSku` and `http2` must be true or false');
+  }
+  if (options.agent !== undefined && typeof (options.agent as { addRequest?: unknown })?.addRequest !== 'function') {
+    invalid('`agent` must be an http.Agent or https.Agent');
+  }
+  const plainAgentForHttps = upstream.protocol === 'https:' && options.agent?.constructor === http.Agent;
+  const secureAgentForHttp = upstream.protocol === 'http:' && options.agent instanceof https.Agent;
+  if (plainAgentForHttps || secureAgentForHttp) {
+    invalid('`agent` must match `upstream`: an https.Agent for https, an http.Agent for http');
+  }
   const timeoutMs = options.timeoutMs ?? 15_000;
-  if (!(timeoutMs > 0 && timeoutMs <= maximumTimerMs)) invalid(`\`timeoutMs\` must be between 1 and ${maximumTimerMs}`);
+  if (!(typeof timeoutMs === 'number' && timeoutMs >= 1 && timeoutMs <= maximumTimerMs)) {
+    invalid(`\`timeoutMs\` must be between 1 and ${maximumTimerMs}`);
+  }
   if (token.startsWith('sk.') && !warned.secretToken) {
     warned.secretToken = true;
     process.emitWarning('A secret (sk.) Mapbox token is configured; maps only need a public (pk.) token.', {
@@ -250,18 +391,50 @@ export const createCore = <Principal>(options: MapboxHandlerOptions<Principal>):
   const emit = (event: MapboxEvent<Principal>) => {
     void new Promise((resolve) => resolve(options.onEvent?.(event))).catch(() => undefined);
   };
-  const scrub = (value: unknown, depth = 0): unknown => {
+  const copyOf = (value: unknown, depth: number, budget: { left: number }): unknown => {
     if (typeof value === 'string') return redactor.text(value);
-    if (depth > 8 || !(value instanceof Error || Array.isArray(value))) return value;
-    Object.getOwnPropertyNames(value).forEach((key) => {
-      const field: unknown = Reflect.get(value, key);
-      if (field instanceof Uint8Array) Reflect.deleteProperty(value, key);
-      else Reflect.set(value, key, scrub(field, depth + 1));
+    if (isPrimitive(value)) return value;
+    if (depth > maximumScrubDepth || typeof value !== 'object' || value === null) return undefined;
+    budget.left -= 1;
+    if (budget.left < 0) return undefined;
+    if (Array.isArray(value)) {
+      return value.slice(0, maximumCopiedItems).map((item) => scrub(item, depth + 1, budget));
+    }
+    if (value instanceof URL) return redactor.text(value.href);
+    const error = value instanceof Error || types.isNativeError(value);
+    const prototype: unknown = Object.getPrototypeOf(value);
+    if (!error && prototype !== Object.prototype && prototype !== null) return undefined;
+    const copy: object = Object.create(error ? knownErrorPrototype(value) : Object.prototype);
+    const keys = error
+      ? ['name', 'message', 'stack', 'code', ...Object.getOwnPropertyNames(value)]
+      : Object.keys(value);
+    new Set(keys.filter((key) => redactor.text(key) === key)).forEach((key) => {
+      const field = readField(value, key);
+      const cleaned =
+        error && nestedErrorFields.includes(key) ? scrub(field, depth + 1, budget) : primitiveOnly(field, budget);
+      if (cleaned === undefined) return;
+      const enumerable = Object.prototype.propertyIsEnumerable.call(value, key);
+      Object.defineProperty(copy, key, { value: cleaned, enumerable, writable: true, configurable: true });
     });
-    return value;
+    return copy;
   };
+  const scrub = (value: unknown, depth = 0, budget = { left: maximumCopiedObjects }): unknown => {
+    try {
+      return copyOf(value, depth, budget);
+    } catch {
+      return undefined;
+    }
+  };
+  const reportable = (error: unknown) => {
+    const copy = scrub(error);
+    return copy === undefined && error !== undefined
+      ? new Error('mapbox-secure: the thrown value could not be copied safely')
+      : copy;
+  };
+  const primitiveOnly = (value: unknown, budget: { left: number }) =>
+    isPrimitive(value) ? scrub(value, 0, budget) : undefined;
   const reportError = (request: MapboxRequestInfo | undefined, error: unknown, status: number, rule?: string | null) =>
-    emit({ type: 'error', request, error: scrub(error), status, ...allowlistFields(rule) });
+    emit({ type: 'error', request, error: reportable(error), status, ...allowlistFields(rule) });
   const reportCancelled = (
     request: MapboxRequestInfo,
     stage: CancelStage,
@@ -300,13 +473,13 @@ export const createCore = <Principal>(options: MapboxHandlerOptions<Principal>):
     try {
       return await whileConnected(request.signal, operation, () => cancelled(request, 'authorizing', started));
     } catch (error) {
-      throw error instanceof Outcome ? error : fail(request, error, 500, message);
+      throw isOutcome(error) ? error : fail(request, error, 500, message);
     }
   };
 
   const describe = (request: CoreRequest, target: Target | null): MapboxRequestInfo => {
     const parameters = new URLSearchParams(target?.search ?? '');
-    const presented = request.headers.get(TOKEN_HEADER) || parameters.get('access_token');
+    const presented = request.headers.get(TOKEN_HEADER) ?? parameters.get('access_token');
     const placeholder = !presented || presented === PLACEHOLDER_TOKEN || /^\w{2}\.x+\.x+$/.test(presented);
     return {
       method: request.method.toUpperCase(),
@@ -330,13 +503,15 @@ export const createCore = <Principal>(options: MapboxHandlerOptions<Principal>):
     started: number,
   ) => {
     const search = [
-      withoutParameters(target.search, clientParameters),
+      withoutParameters(target.search, [...clientParameters, 'callback']),
       authorized.sku && `sku=${authorized.sku}`,
       `access_token=${encodeURIComponent(token)}`,
     ]
       .filter(Boolean)
       .join('&');
-    if (request.signal.aborted) throw cancelled(authorized, 'authorizing', started, rule);
+    if (request.signal.aborted || request.answeredElsewhere?.()) {
+      throw cancelled(authorized, 'authorizing', started, rule);
+    }
     const abort = new AbortController();
     const watch = stallWatch(settings.timeoutMs, () => abort.abort(new Error('No progress from Mapbox')));
     const onClientAbort = () => abort.abort(request.signal.reason);
@@ -352,11 +527,23 @@ export const createCore = <Principal>(options: MapboxHandlerOptions<Principal>):
         throw request.signal.aborted
           ? cancelled(authorized, 'awaiting-upstream', started, rule)
           : abort.signal.aborted
-            ? fail(authorized, error, 504, 'Mapbox did not respond in time', rule)
+            ? fail(
+                authorized,
+                new Error('Mapbox did not respond within timeoutMs', { cause: error }),
+                504,
+                'Mapbox did not respond in time',
+                rule,
+              )
             : fail(authorized, error, 502, 'Could not reach Mapbox', rule);
       });
     watch.touch();
-    return { upstream, stalledSignal: abort.signal, release: watch.stop, touch: watch.touch };
+    return {
+      upstream,
+      stalledSignal: abort.signal,
+      release: watch.stop,
+      touch: watch.touch,
+      watchOutflow: watch.watchOutflow,
+    };
   };
 
   const forward = async (
@@ -367,7 +554,7 @@ export const createCore = <Principal>(options: MapboxHandlerOptions<Principal>):
     started: number,
   ): Promise<CoreResponse> => {
     const range = isRasterArrayPath(target.path) ? parseRange(request.headers.get('range')) : undefined;
-    const { upstream, stalledSignal, release, touch } = await openUpstream(
+    const { upstream, stalledSignal, release, touch, watchOutflow } = await openUpstream(
       request,
       authorized,
       target,
@@ -375,11 +562,18 @@ export const createCore = <Principal>(options: MapboxHandlerOptions<Principal>):
       rule,
       started,
     );
+    if (request.answeredElsewhere?.()) {
+      release();
+      upstream.cancel();
+      throw cancelled(authorized, 'awaiting-upstream', started, rule);
+    }
     const plan = planResponse(upstream, {
       method: authorized.method,
       acceptEncoding: request.uncompressed ? null : request.headers.get('accept-encoding'),
+      ifNoneMatch: request.headers.get('if-none-match'),
       range,
       redactor,
+      tileJson: isTileJsonPath(target.path),
     });
     if (typeof plan === 'string') {
       release();
@@ -387,9 +581,10 @@ export const createCore = <Principal>(options: MapboxHandlerOptions<Principal>):
       throw fail(authorized, new Error(`Unexpected upstream ${plan}`), 502, 'Unexpected response from Mapbox', rule);
     }
     const { status } = plan;
+    const delivery: { handedOver: boolean; error?: unknown } = { handedOver: false };
     const failedStatus = (committed: boolean) => (committed ? status : stalledSignal.aborted ? 504 : 502);
-    const report = (bytes: number, error: unknown, committed: boolean) => {
-      if (request.signal.aborted) return reportCancelled(authorized, 'streaming', started, bytes, rule);
+    const report = (bytes: number, error: unknown, committed: boolean, cancelled = request.signal.aborted) => {
+      if (cancelled) return reportCancelled(authorized, 'streaming', started, bytes, rule);
       if (error !== undefined) return reportError(authorized, error, failedStatus(committed), rule);
       emit({
         type: 'completed',
@@ -410,15 +605,24 @@ export const createCore = <Principal>(options: MapboxHandlerOptions<Principal>):
       signal: request.signal,
       stalledSignal,
       onProgress: touch,
-      finish: (bytes, error, committed) => {
+      watchOutflow,
+      queuedForBrowser: request.queuedForBrowser,
+      browserIdleAllowanceMs: browserIdleAllowance * settings.timeoutMs,
+      finish: (bytes, error, committed, browserStopped) => {
         release();
-        report(bytes, error, committed);
+        delivery.error = error;
+        const cancelled = request.signal.aborted || browserStopped;
+        setImmediate(() => report(bytes, error, committed && delivery.handedOver, cancelled));
       },
     });
-    if (await streaming) return { status, headers: plan.headers, body };
+    if ((await streaming) && !body.destroyed) {
+      delivery.handedOver = true;
+      return { status, headers: plan.headers, body };
+    }
     if (request.signal.aborted) return jsonResponse(499, 'Client closed request');
-    return stalledSignal.aborted
-      ? jsonResponse(504, 'Mapbox did not respond in time')
+    if (stalledSignal.aborted) return jsonResponse(504, 'Mapbox did not respond in time');
+    return refused(delivery.error)
+      ? jsonResponse(502, 'Unexpected response from Mapbox')
       : jsonResponse(502, 'Mapbox ended the response early');
   };
 
@@ -439,8 +643,17 @@ export const createCore = <Principal>(options: MapboxHandlerOptions<Principal>):
       return deny(details, 'cross-site', 403, `Requests with Sec-Fetch-Site "${fetchSite}" are not allowed`);
     }
     if (!target) return deny(details, 'invalid-path', 400, 'Invalid path');
-    if (hasRepeatedParameters(details.query)) {
+    if (hasRepeatedParameters(new URLSearchParams(target.search))) {
       return deny(details, 'invalid-path', 400, 'Repeated query parameters are not allowed');
+    }
+    if (target.search.split('&').length > maximumParameters) {
+      return deny(details, 'invalid-path', 400, `More than ${maximumParameters} query parameters are not allowed`);
+    }
+    if (hasMisreadPairs(target.search)) {
+      return deny(details, 'invalid-path', 400, 'Query parameters that Mapbox would read differently are not allowed');
+    }
+    if (hasBracketedNames(details.query)) {
+      return deny(details, 'invalid-path', 400, 'Query parameter names with brackets are not allowed');
     }
     if (isBlockedPath(target.path)) return deny(details, 'blocked-path', 403, 'This Mapbox API is not available here');
 
@@ -466,7 +679,7 @@ export const createCore = <Principal>(options: MapboxHandlerOptions<Principal>):
   return (request) => {
     const started = performance.now();
     return handle(request, started).catch((error: unknown) => {
-      if (error instanceof Outcome) return error.response;
+      if (isOutcome(error)) return error.response;
       reportError(undefined, error, 500);
       return jsonResponse(500, 'Internal error');
     });

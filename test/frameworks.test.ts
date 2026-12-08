@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
+import net from 'node:net';
 import { after, before, beforeEach, describe, it } from 'node:test';
 import express from 'express';
 import Fastify from 'fastify';
-import { createClientTokens, createMapboxHandler, mapboxGlAssets, rules } from '../src/index.ts';
+import { createClientTokens, createMapboxHandler, type MapboxEvent, mapboxGlAssets, rules } from '../src/index.ts';
 import {
   listen,
   type MockMapbox,
@@ -13,6 +14,7 @@ import {
   startServer,
   TILE_BYTES,
   tile,
+  until,
 } from './helpers.ts';
 
 const mockState: { mock?: MockMapbox } = {};
@@ -113,10 +115,208 @@ describe('Express', () => {
     const server = await startServer(app);
     try {
       const statuses = await sequence(
-        ['/mapbox/styles/v1/mapbox/streets-v12', '/mapbox/mapbox/styles/v1/mapbox/streets-v12'],
+        [
+          '/mapbox/styles/v1/mapbox/streets-v12',
+          '/mapbox/mapbox/styles/v1/mapbox/streets-v12',
+          '/MAPBOX/mapbox/styles/v1/mapbox/streets-v12',
+        ],
         async (path) => (await request(`${server.url}${path}`)).status,
       );
-      assert.deepEqual(statuses, [200, 403]);
+      assert.deepEqual(statuses, [200, 403, 403]);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('accepts the full public path as basePath when a parent mount strips part of it', async () => {
+    const app = express();
+    app.use('/a', handlerFor(() => true, '/a/mapbox').middleware);
+    const nested = express.Router();
+    nested.use(handlerFor(() => true, '/b/mapbox').middleware);
+    app.use('/b', nested);
+    const routed = express.Router();
+    routed.get('/mapbox/*splat', handlerFor(() => true, '/c/mapbox').middleware);
+    app.use('/c', routed);
+    app.use('/d', handlerFor(() => true, '/').middleware);
+    const below = express.Router();
+    below.use(handlerFor(() => true).middleware);
+    below.get('/health', (_incoming, response) => {
+      response.send('below-ok');
+    });
+    app.use('/mapbox/v2', below);
+    const server = await startServer(app);
+    try {
+      const statuses = await sequence(
+        [
+          '/a/mapbox/styles/v1/mapbox/streets-v12',
+          '/b/mapbox/styles/v1/mapbox/streets-v12',
+          '/c/mapbox/styles/v1/mapbox/streets-v12',
+          '/a/mapbox/mapbox/styles/v1/mapbox/streets-v12',
+          '/a/styles/v1/mapbox/streets-v12',
+          '/a/a/mapbox/styles/v1/mapbox/streets-v12',
+          '/d/styles/v1/mapbox/streets-v12',
+          '/mapbox/v2/mapbox/styles/v1/mapbox/streets-v12',
+          '/mapbox/v2/health',
+        ],
+        async (path) => {
+          const response = await request(`${server.url}${path}`);
+          return response.text === 'below-ok' ? response.text : response.status;
+        },
+      );
+      assert.deepEqual(statuses, [200, 200, 200, 403, 404, 404, 200, 200, 'below-ok']);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('leaves alone a response another handler has started, and never contacts Mapbox for it', async () => {
+    const events: MapboxEvent[] = [];
+    const mapbox = createMapboxHandler({
+      accessToken: REAL_TOKEN,
+      upstream: mock().url,
+      authorize: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        return true;
+      },
+      allow: [rules.mapRendering()],
+      onEvent: (event) => events.push(event),
+    });
+    const app = express();
+    app.use((_incoming, outgoing, next) => {
+      setTimeout(() => {
+        outgoing.writeHead(503, { 'content-type': 'text/plain' });
+        outgoing.write('busy, ');
+        setTimeout(() => outgoing.end('try later'), 200);
+      }, 30);
+      next();
+    });
+    app.use(mapbox.middleware);
+    const server = await startServer(app);
+    try {
+      const response = await request(`${server.url}${tile(1)}`);
+      assert.deepEqual([response.status, response.text], [503, 'busy, try later']);
+      await until(() => events.length === 1);
+      assert.equal(events[0]?.type, 'cancelled');
+      assert.equal(mock().requests.length, 0);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('serves under a wildcard mount, which leaves only "/" in req.url', async () => {
+    const app = express();
+    app.use('/mapbox/*splat', handlerFor(() => true).middleware);
+    const server = await startServer(app);
+    try {
+      assert.equal((await request(`${server.url}/mapbox/styles/v1/mapbox/streets-v12`)).status, 200);
+      assert.equal((await request(`${server.url}/mapbox/styles/v1/acme/mapbox?fresh=true`)).status, 200);
+      assert.deepEqual(
+        mock().requests.map((call) => [call.path, call.query.get('fresh')]),
+        [
+          ['/styles/v1/mapbox/streets-v12', null],
+          ['/styles/v1/acme/mapbox', 'true'],
+        ],
+        'even a path whose last segment matches the mount',
+      );
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('serves absolute-form request targets, refusing path tricks in them as in origin-form', async () => {
+    const app = express();
+    app.use('/mapbox', handlerFor(() => true).middleware);
+    const server = await startServer(app);
+    const { hostname, port } = new URL(server.url);
+    const statusLine = (target: string) =>
+      new Promise<string>((resolve, reject) => {
+        const socket = net.connect(Number(port), hostname, () => {
+          socket.write(`GET ${target} HTTP/1.1\r\nHost: ${hostname}\r\nConnection: close\r\n\r\n`);
+        });
+        const chunks: Buffer[] = [];
+        socket
+          .on('data', (chunk: Buffer) => chunks.push(chunk))
+          .on('end', () => resolve(Buffer.concat(chunks).toString('latin1').split('\r\n')[0] ?? ''));
+        socket.on('error', reject);
+      });
+    try {
+      const lines = await sequence(
+        [
+          `${server.url}/mapbox/styles/v1/mapbox/streets-v12`,
+          `${server.url}/mapbox/styles/v1/x/../mapbox/streets-v12`,
+          `${server.url}/mapbox/styles/v1/x/%2e%2e/mapbox/streets-v12`,
+        ],
+        statusLine,
+      );
+      assert.deepEqual(lines, ['HTTP/1.1 200 OK', 'HTTP/1.1 400 Bad Request', 'HTTP/1.1 400 Bad Request']);
+      assert.deepEqual(
+        mock().requests.map((call) => call.path),
+        ['/styles/v1/mapbox/streets-v12'],
+      );
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('adds to the Vary header that CORS middleware set, instead of replacing it', async () => {
+    const app = express();
+    app.use(
+      '/mapbox',
+      (_incoming, response, next) => {
+        response.setHeader('vary', 'Origin');
+        response.setHeader('access-control-allow-origin', 'https://app.example.com');
+        next();
+      },
+      handlerFor(() => true).middleware,
+    );
+    const server = await startServer(app);
+    try {
+      const response = await request(`${server.url}/mapbox/styles/v1/mapbox/streets-v12`, {
+        headers: { 'accept-encoding': 'gzip' },
+      });
+      assert.deepEqual(
+        [response.status, response.headers.vary, response.headers['access-control-allow-origin']],
+        [200, 'Origin, accept-encoding', 'https://app.example.com'],
+      );
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('stops at once when other middleware answers first, such as a request timeout', async () => {
+    const events: MapboxEvent[] = [];
+    const signals: AbortSignal[] = [];
+    const endpoint = createMapboxHandler({
+      accessToken: REAL_TOKEN,
+      upstream: mock().url,
+      authorize: async (info) => {
+        signals.push(info.signal);
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        return true;
+      },
+      allow: [rules.mapRendering()],
+      onEvent: (event) => events.push(event),
+    });
+    const app = express();
+    app.use(
+      '/mapbox',
+      (_incoming, response, next) => {
+        setTimeout(() => response.status(503).send('timed out'), 20);
+        next();
+      },
+      endpoint.middleware,
+    );
+    const server = await startServer(app);
+    try {
+      const response = await request(`${server.url}/mapbox/styles/v1/mapbox/streets-v12`);
+      assert.deepEqual([response.status, response.text], [503, 'timed out']);
+      await until(() => events.length === 1);
+      assert.equal(signals[0]?.aborted, true);
+      assert.deepEqual(
+        events.map((event) => event.type === 'cancelled' && event.stage),
+        ['authorizing'],
+      );
+      assert.equal(mock().requests.length, 0);
     } finally {
       await server.close();
     }
@@ -222,6 +422,41 @@ describe('web handler (Next.js route handlers, Hono, …)', () => {
   const endpoint = () => handlerFor((info) => (info.headers.get('cookie')?.includes('sid=') ? { id: 'alice' } : false));
   const make = (path: string, init: RequestInit = {}) => new Request(`https://app.example.com${path}`, init);
 
+  it('treats null extras like missing ones and refuses misspelt extras', async () => {
+    const seen: unknown[] = [];
+    const mapbox = handlerFor((request) => {
+      seen.push(request.context);
+      return true;
+    });
+    const web = new Request(`https://app.example.com${tile(1)}`);
+    await (await mapbox.handleRequest(web, { context: undefined })).arrayBuffer();
+    await (await mapbox.handleRequest(web, null as never)).arrayBuffer();
+    await (await mapbox.handleRequest(web, { context: null } as never)).arrayBuffer();
+    await assert.rejects(
+      mapbox.handleRequest(web, { uncompresed: true } as never),
+      /handleRequest\(\) has no option "uncompresed"/,
+    );
+    await assert.rejects(
+      mapbox.handleRequest(web, { uncompressed: 'true' } as never),
+      /`uncompressed` must be true or false/,
+    );
+    await assert.rejects(mapbox.handleRequest(web, { ip: 42 } as never), /`ip` must be a string/);
+    const failures: unknown[] = [];
+    const server = await startServer((incoming, outgoing) => {
+      const extras = incoming.url?.includes('/1/2/') ? null : { uncompresed: true };
+      mapbox.handleNode(incoming, outgoing, extras as never).catch((error: unknown) => failures.push(error));
+    });
+    try {
+      assert.equal((await request(`${server.url}${tile(2)}`)).status, 200);
+      assert.equal((await request(`${server.url}${tile(3)}`)).status, 500);
+      assert.match(String(failures[0]), /handleNode\(\) has no option "uncompresed"/);
+      assert.deepEqual(seen.slice(0, 3), [web, web, web]);
+      assert.equal(typeof (seen[3] as { method?: unknown } | undefined)?.method, 'string');
+    } finally {
+      await server.close();
+    }
+  });
+
   it('streams responses as web Responses', async () => {
     const tileResponse = await endpoint().handleRequest(
       make(tile(3, 0), {
@@ -254,7 +489,7 @@ describe('web handler (Next.js route handlers, Hono, …)', () => {
     const document = JSON.parse(tilejson ?? '') as { tiles: string[] };
     assert.match(document.tiles[0] ?? '', /access_token=pk\.x+\.x+$/);
     assert.ok(
-      mock().requests.every((call) => call.headers['accept-encoding'] === 'br, gzip'),
+      mock().requests.every((call) => call.headers['accept-encoding'] === 'gzip'),
       'still compressed from Mapbox',
     );
   });

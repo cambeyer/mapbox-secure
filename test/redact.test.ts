@@ -12,7 +12,7 @@ const redactor = createRedactor(REAL_TOKEN);
 const segments = REAL_TOKEN.split('.').filter((segment) => segment.length >= 8);
 const leaks = (output: Buffer | string) => segments.some((segment) => output.includes(segment));
 const publicPrefix = REAL_TOKEN.indexOf(segments[0] ?? '');
-const minimumVisible = 4;
+const minimumVisible = 8;
 
 const random = (seed: number) => {
   const state = { value: seed };
@@ -97,6 +97,14 @@ describe('streaming redaction', () => {
     );
     assert.ok(splits.every((output) => output === expected));
     assert.equal(await redactChunks([...body]), expected);
+  });
+
+  it('scrubs a chunk holding the token thousands of times without running out of stack', async () => {
+    const signature = REAL_TOKEN.split('.')[2] ?? '';
+    const flood = Buffer.from(`${signature} `.repeat(20_000));
+    const output = await text(Readable.from([flood]).pipe(redactor.stream()));
+    assert.equal(output.length, flood.length);
+    assert.ok(!output.includes(signature));
   });
 
   it('masks a token cut off at the end of a body', async () => {

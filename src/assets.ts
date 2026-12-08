@@ -1,22 +1,28 @@
 import { createHandlers, type MapboxHandler } from './adapters.ts';
 import { jsonResponse } from './handler.ts';
 import { normalizeBasePath } from './paths.ts';
-import { invalid, trimTrailingSlashes } from './shared.ts';
+import { invalid, optionsOf, trimTrailingSlashes } from './shared.ts';
 
 export interface MapboxGlAssetsOptions {
   /** Default `https://api.mapbox.com/mapbox-gl-js`. */
-  cdn?: string;
+  cdn?: string | undefined;
   /** Default `/mapbox-gl-js`. */
-  basePath?: string;
+  basePath?: string | undefined;
 }
 
 const assetPath = /^(?:\/[\w-][\w.-]*)+\.(?:wasm|js)$/;
 
-export const mapboxGlAssets = ({
-  cdn = 'https://api.mapbox.com/mapbox-gl-js',
-  basePath = '/mapbox-gl-js',
-}: MapboxGlAssetsOptions = {}): MapboxHandler => {
-  const origin = /^https?:\/\//.test(cdn) ? trimTrailingSlashes(cdn) : invalid('`cdn` must be an http(s) URL');
+export const mapboxGlAssets = (options: MapboxGlAssetsOptions = {}): MapboxHandler => {
+  const { cdn = 'https://api.mapbox.com/mapbox-gl-js', basePath = '/mapbox-gl-js' } = optionsOf(
+    options,
+    ['cdn', 'basePath'],
+    'mapboxGlAssets()',
+  );
+  const parsed = typeof cdn === 'string' ? URL.parse(cdn) : null;
+  const origin =
+    parsed && ['http:', 'https:'].includes(parsed.protocol) && !/[?#]/.test(parsed.href)
+      ? trimTrailingSlashes(parsed.href)
+      : invalid('`cdn` must be an http(s) URL without a query or hash');
   return createHandlers(async ({ method, target }) => {
     const path = target.split('?')[0] ?? '';
     if (!['GET', 'HEAD'].includes(method.toUpperCase())) {

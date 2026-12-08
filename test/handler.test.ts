@@ -1,19 +1,28 @@
 import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
 import http from 'node:http';
 import http2 from 'node:http2';
 import net from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Readable } from 'node:stream';
+import { buffer } from 'node:stream/consumers';
 import { after, before, beforeEach, describe, it } from 'node:test';
+import util from 'node:util';
+import vm from 'node:vm';
 import zlib from 'node:zlib';
 import {
   createMapboxHandler,
   type MapboxEvent,
   type MapboxHandlerOptions,
+  mapboxGlAssets,
+  OversizedBodyError,
   PLACEHOLDER_TOKEN,
   rules,
   TokenInBodyError,
-  TrailingDataError,
   UnproductiveBodyError,
 } from '../src/index.ts';
+import { rewriteThreeDTileUrls } from '../src/tilejson.ts';
 import {
   closeServer,
   ignore,
@@ -28,6 +37,7 @@ import {
   TILE_BYTES,
   tile,
   until,
+  wait,
 } from './helpers.ts';
 
 type User = { id: string; plan: string };
@@ -84,6 +94,8 @@ describe('configuration', () => {
     assert.throws(() => createMapboxHandler({ ...valid, upstream: 'ftp://example.com' }), /http\(s\)/);
     assert.throws(() => createMapboxHandler({ ...valid, timeoutMs: 0 }), /timeoutMs/);
     assert.throws(() => createMapboxHandler({ ...valid, timeoutMs: 2 ** 31 }), /timeoutMs/);
+    assert.throws(() => createMapboxHandler({ ...valid, timeoutMs: '100' as never }), /timeoutMs/);
+    assert.throws(() => createMapboxHandler({ ...valid, timeoutMs: 0.5 }), /timeoutMs/);
     assert.throws(() => createMapboxHandler({ ...valid, allowlistMode: 'warn' as never }), /allowlistMode/);
     assert.throws(
       () => createMapboxHandler({ ...valid, allowedFetchSites: 'same-site' as never }),
@@ -91,6 +103,67 @@ describe('configuration', () => {
     );
     assert.throws(() => createMapboxHandler({ ...valid, allowedFetchSites: [] }), /allowedFetchSites/);
     assert.throws(() => createMapboxHandler({ ...valid, allowedFetchSites: ['nearby' as never] }), /allowedFetchSites/);
+    assert.throws(() => createMapboxHandler({ ...valid, basePath: 123 as never }), /`basePath` must be a path/);
+    assert.throws(
+      () => createMapboxHandler({ ...valid, basePath: 'https://app.example.com/mapbox' }),
+      /`basePath` must be a path/,
+    );
+    assert.throws(() => createMapboxHandler({ ...valid, basePath: '/mapbox?x=1' }), /`basePath` must be a path/);
+    assert.throws(
+      () => createMapboxHandler({ ...valid, upstream: 'https://user:secret@gateway.example.com' }),
+      /must not contain credentials/,
+    );
+    assert.throws(() => createMapboxHandler({ ...valid, requireSku: 'yes' as never }), /true or false/);
+    assert.throws(() => createMapboxHandler({ ...valid, http2: 1 as never }), /true or false/);
+    assert.throws(() => createMapboxHandler({ ...valid, agent: {} as never }), /`agent` must be an http\.Agent/);
+    assert.throws(() => createMapboxHandler({ ...valid, basePath: '/map box' }), /`basePath` must be a path/);
+    assert.throws(() => createMapboxHandler({ ...valid, referer: 'not a url' }), /`referer`/);
+    assert.throws(() => createMapboxHandler({ ...valid, agent: new http.Agent() }), /must match `upstream`/);
+    assert.throws(() => rules.styles(42 as never), /"owner\/styleId" strings/);
+    assert.throws(() => rules.tilesets(42 as never), /invalid tileset id/);
+    assert.doesNotThrow(() =>
+      createMapboxHandler({ ...valid, onEvent: undefined, basePath: undefined, referer: undefined }),
+    );
+    assert.throws(() => createMapboxHandler({ ...valid, referer: 'https://app.example.com/\nx' }), /`referer`/);
+    assert.throws(() => createMapboxHandler({ ...valid, basepath: '/x' } as never), /has no option "basepath"/);
+    ['http://api.mapbox.com', 'http://api.mapbox.com.', 'http://api.mapbox.com%2E/', 'http://API.MAPBOX.CN'].forEach(
+      (upstream) => {
+        assert.throws(() => createMapboxHandler({ ...valid, upstream }), /must use https/);
+      },
+    );
+    assert.throws(
+      () => createMapboxHandler({ ...valid, allow: [{ path: '/styles/**', When: () => false } as never] }),
+      /has no field "When"/,
+    );
+    ['//mapbox', '/a/../b', '\\mapbox', '/a/./b', ' ', '//', '/mapbox/*', '/:tenant/mapbox'].forEach((basePath) => {
+      assert.throws(() => createMapboxHandler({ ...valid, basePath }), /`basePath` must be a path/);
+    });
+    assert.doesNotThrow(() =>
+      createMapboxHandler({ ...valid, requireSku: null, http2: null, onEvent: null, agent: null } as never),
+    );
+    assert.throws(() => mapboxGlAssets({ cnd: 'https://cdn.example.com' } as never), /has no option "cnd"/);
+    assert.throws(() => createMapboxHandler({ ...valid, onEvent: 'log' as never }), /`onEvent` must be a function/);
+    assert.throws(() => createMapboxHandler({ ...valid, allow: [{ path: 123 as never }] }), /glob string or a RegExp/);
+    assert.throws(() => createMapboxHandler({ ...valid, allow: [{ when: 'x' as never }] }), /when must be a function/);
+    assert.throws(
+      () => createMapboxHandler({ ...valid, allow: [{ path: '/x', name: 5 as never }] }),
+      /name must be a string/,
+    );
+    assert.throws(
+      () => createMapboxHandler({ ...valid, allow: [{ path: null, when: null } as never] }),
+      /needs a path/,
+    );
+    assert.doesNotThrow(() =>
+      createMapboxHandler({
+        ...valid,
+        allow: [{ path: '/x', when: null, name: null } as never, { path: null, when: () => true } as never],
+      }),
+    );
+    assert.throws(() => mapboxGlAssets({ cdn: 'https://cdn.example.com/x?y=1' }), /without a query/);
+    assert.throws(() => mapboxGlAssets({ cdn: 'https://cdn.example.com/gl?' }), /without a query/);
+    assert.throws(() => mapboxGlAssets({ cdn: 'https://cdn.example.com/gl#' }), /without a query/);
+    assert.throws(() => mapboxGlAssets({ cdn: 'cdn.example.com' }), /http\(s\) URL/);
+    assert.doesNotThrow(() => mapboxGlAssets(null as never));
     assert.throws(
       () => createMapboxHandler({ ...valid, allow: [rules.mapRendering as never] }),
       /call it: rules\.mapRendering\(\)/,
@@ -182,6 +255,7 @@ describe('token scrubbing', () => {
         responses.map((response) => response.headers['content-encoding']),
         ['br', 'gzip', undefined],
       );
+      assert.equal(responses[1]?.raw[8], 4, 'gzip is written at its fastest level, like the fast Brotli');
       const style = await endpoint.get('/mapbox/styles/v1/mapbox/streets-v12', { 'accept-encoding': 'br, gzip' });
       assert.deepEqual(
         [style.headers['content-encoding'], style.headers.etag, style.headers.vary],
@@ -215,8 +289,8 @@ describe('token scrubbing', () => {
       if (!url.pathname.endsWith('.glb')) return false;
       const encoded = url.searchParams.get('encoding');
       const body = Buffer.concat([secretInside, percentEncoded]);
-      const payload =
-        encoded === 'br' ? zlib.brotliCompressSync(body) : encoded === 'deflate' ? zlib.deflateSync(body) : body;
+      const compress = { gzip: zlib.gzipSync, br: zlib.brotliCompressSync, deflate: zlib.deflateSync }[encoded ?? ''];
+      const payload = compress ? compress(body) : body;
       response.writeHead(200, {
         'content-type': 'application/octet-stream',
         ...(encoded ? { 'content-encoding': encoded } : { 'content-length': String(payload.length) }),
@@ -227,10 +301,18 @@ describe('token scrubbing', () => {
       return true;
     });
     try {
-      const responses = await sequence(['', 'br', 'deflate'], (encoding) =>
-        endpoint.get(`/mapbox/3dtiles/v1/mapbox.buildings/14/1/2.glb?encoding=${encoding}`, {
-          'accept-encoding': 'gzip',
-        }),
+      const glb = (encoding: string) =>
+        `/mapbox/3dtiles/v1/mapbox.buildings/14/1/2.glb?encoding=${encoding}&sku=${sku(1)}`;
+      const responses = await sequence(['', 'gzip'], (encoding) =>
+        endpoint.get(glb(encoding), { 'accept-encoding': 'identity' }),
+      );
+      const refused = await sequence(['br', 'deflate'], (encoding) =>
+        endpoint.get(glb(encoding), { 'accept-encoding': 'identity' }),
+      );
+      assert.deepEqual(
+        refused.map((response) => response?.status),
+        [502, 502],
+        'only the gzip Mapbox is asked for is decoded',
       );
       responses.forEach((response) => {
         assert.equal(response.status, 200);
@@ -244,7 +326,7 @@ describe('token scrubbing', () => {
         undefined,
         'uncompressed upstream bodies are not compressed',
       );
-      assert.equal(responses[1]?.headers['content-encoding'], 'gzip');
+      assert.equal(responses[1]?.headers['content-encoding'], undefined, 'decoded binary is not compressed again');
     } finally {
       await endpoint.close();
     }
@@ -274,7 +356,7 @@ describe('token scrubbing', () => {
     }
   });
 
-  it('handles HEAD, 304 and upstream errors', async () => {
+  it('handles HEAD, 304 and upstream errors, answering a Mapbox 401 with 502 so it never looks like signing out', async () => {
     const endpoint = await setup();
     mock().use((request, response, url) => {
       if (url.pathname.endsWith('/broken')) {
@@ -288,17 +370,25 @@ describe('token scrubbing', () => {
       return true;
     });
     try {
+      const before = mock().requests.length;
       const head = await endpoint.get('/mapbox/styles/v1/mapbox/streets-v12', {}, 'HEAD');
       assert.equal(head.status, 200);
-      assert.equal(mock().requests.at(-1)?.method, 'HEAD');
+      assert.ok(
+        mock()
+          .requests.slice(before)
+          .some((call) => call.method === 'HEAD'),
+      );
       const notModified = await endpoint.get('/mapbox/styles/v1/mapbox/streets-v12', {
         'if-none-match': '"style-etag"',
       });
       assert.equal(notModified.status, 304);
       assert.equal(notModified.headers['cache-control'], 'private, max-age=60');
       const failed = await endpoint.get('/mapbox/styles/v1/mapbox/broken');
-      assert.equal(failed.status, 401);
+      assert.equal(failed.status, 502);
       assert.ok(!failed.text.includes(REAL_TOKEN));
+      await until(() => endpoint.events.length > 0);
+      const refused = endpoint.events.at(-1);
+      assert.match(String(refused?.type === 'error' && refused.error), /Mapbox refused the access token/);
     } finally {
       await endpoint.close();
     }
@@ -318,6 +408,11 @@ describe('token scrubbing', () => {
         response.end('opaque');
         return true;
       }
+      if (url.pathname.endsWith('/echoed')) {
+        response.writeHead(200, { 'content-type': 'application/json', 'content-encoding': REAL_TOKEN });
+        response.end('opaque');
+        return true;
+      }
       response.writeHead(302, { location: 'https://evil.example.com/' });
       response.end();
       return true;
@@ -330,19 +425,65 @@ describe('token scrubbing', () => {
       assert.equal(redirected.status, 502);
       assert.equal(redirected.headers.location, undefined);
       assert.equal((await endpoint.get('/mapbox/styles/v1/mapbox/zstd')).status, 502);
+      assert.equal((await endpoint.get('/mapbox/styles/v1/mapbox/echoed')).status, 502);
       assert.equal((await impatient.get('/mapbox/styles/v1/mapbox/slow')).status, 504);
       assert.equal((await impatient.get('/mapbox/styles/v1/mapbox/headers-only')).status, 504);
       assert.equal((await unreachable.get('/mapbox/styles/v1/mapbox/streets-v12')).status, 502);
       assert.deepEqual(
         [...endpoint.events, ...impatient.events, ...unreachable.events].map((event) => event.type),
-        ['error', 'error', 'error', 'error', 'error'],
+        ['error', 'error', 'error', 'error', 'error', 'error'],
+      );
+      const echoed = String(endpoint.events[2]?.type === 'error' && endpoint.events[2].error).toLowerCase();
+      assert.ok(
+        REAL_TOKEN.split('.')
+          .filter((segment) => segment.length >= 8)
+          .every((segment) => !echoed.includes(segment.toLowerCase())),
+        `the token echoed in a header stays out of the error: ${echoed}`,
       );
       assert.deepEqual(
-        impatient.events.map((event) => event.type === 'error' && event.status),
-        [504, 504],
+        impatient.events.map((event) => event.type === 'error' && [event.status, String(event.error)]),
+        [
+          [504, 'Error: Mapbox did not respond within timeoutMs'],
+          [504, 'Error: No progress for timeoutMs'],
+        ],
       );
     } finally {
       await Promise.all([endpoint.close(), impatient.close(), unreachable.close()]);
+    }
+  });
+
+  it('never sends a request for an https upstream over a connection without TLS', async (context) => {
+    const received: Buffer[] = [];
+    const sockets: net.Socket[] = [];
+    const listener = net.createServer((socket) => {
+      sockets.push(socket);
+      socket.on('data', (chunk: Buffer) => received.push(chunk));
+    });
+    await new Promise<void>((resolve) => listener.listen(0, '127.0.0.1', resolve));
+    const { port } = listener.address() as net.AddressInfo;
+    class ForwardingAgent extends http.Agent {}
+    const agent = Object.assign(new ForwardingAgent(), { protocol: 'https:' });
+    context.mock.method(agent, 'createConnection', () => net.connect(port, '127.0.0.1'));
+    const events: MapboxEvent[] = [];
+    const mapbox = createMapboxHandler({
+      accessToken: REAL_TOKEN,
+      agent,
+      authorize: () => true,
+      allow: [rules.mapRendering()],
+      onEvent: (event) => events.push(event),
+    });
+    try {
+      const response = await mapbox.handleRequest(new Request(`https://app.example.com${tile(1)}`));
+      assert.equal(response.status, 502);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      assert.equal(Buffer.concat(received).length, 0);
+      assert.match(String(events[0]?.type === 'error' && events[0].error), /without TLS/);
+    } finally {
+      sockets.forEach((socket) => {
+        socket.destroy();
+      });
+      listener.close();
+      agent.destroy();
     }
   });
 
@@ -371,7 +512,7 @@ describe('token scrubbing', () => {
       const column = Number(url.pathname.split('/')[4]);
       response.writeHead(200, {
         'content-type': column === 3 || column === 5 ? 'application/json' : 'application/x-protobuf',
-        'content-encoding': column === 5 ? 'br' : 'gzip',
+        'content-encoding': 'gzip',
         ...(column === 1 ? { 'content-length': '0' } : {}),
       });
       response.end();
@@ -436,7 +577,8 @@ describe('token scrubbing', () => {
     try {
       const response = await endpoint.get(tile(80, 0), { 'accept-encoding': 'gzip;q=0, *' });
       assert.equal(response.headers['cache-control'], 'private, max-age=2592000');
-      assert.equal(mock().requests.at(-1)?.headers['accept-encoding'], 'br, deflate');
+      const call = upstreamCalls('/v4/').find((candidate) => candidate.query.get('sku') === sku(80));
+      assert.equal(call?.headers['accept-encoding'], 'identity', 'Mapbox is only ever asked for gzip');
     } finally {
       await endpoint.close();
     }
@@ -474,17 +616,35 @@ describe('access control', () => {
     }
   });
 
-  it('refuses repeated query parameters, so rules see exactly what Mapbox gets', async () => {
+  it('refuses repeated or bracketed query parameters, so rules see exactly what Mapbox gets', async () => {
     const endpoint = await setup({
       allow: [{ path: '/geocoding/v5/mapbox.places/*', when: (info) => Number(info.query.get('limit')) <= 5 }],
     });
     try {
       const path = '/mapbox/geocoding/v5/mapbox.places/x.json';
-      const statuses = await sequence(['?limit=1', '?limit=10', '?limit=1&limit=10', '?limit=1&%6cimit=10'], (query) =>
-        endpoint.get(`${path}${query}`).then((response) => response.status),
+      const statuses = await sequence(
+        [
+          '?limit=1',
+          '?limit=10',
+          '?limit=1&limit=10',
+          '?limit=1&%6cimit=10',
+          '?limit[]=10',
+          '?limit%5B%5D=10&limit=1',
+          '?access_token[]=pk.mine',
+          '?&?limit=1&limit=10',
+          '???limit=1&limit=10',
+          '?access_token=x&?limit=1&limit=10',
+          '?sku=x&?limit=10',
+          '?limit=1]=x',
+          '?limit=1%5d=x',
+          '?limit=1%5D%3Dx',
+          `?limit=1${'&'.repeat(200)}`,
+          `?limit=1${'&'.repeat(199)}`,
+        ],
+        (query) => endpoint.get(`${path}${query}`).then((response) => response.status),
       );
-      assert.deepEqual(statuses, [404, 403, 400, 400]);
-      assert.equal(upstreamCalls('/geocoding/').length, 1);
+      assert.deepEqual(statuses, [404, 403, 400, 400, 400, 400, 400, 400, 400, 400, 400, 400, 400, 403, 400, 404]);
+      assert.equal(upstreamCalls('/geocoding/').length, 2);
     } finally {
       await endpoint.close();
     }
@@ -651,10 +811,32 @@ describe('access control', () => {
         200,
       );
       assert.equal((await endpoint.get('/mapbox/v4/mapbox.mapbox-streets-v8/1/0/0.vector.pbf')).status, 403);
+      assert.equal((await endpoint.get('/mapbox/3dtiles/v1/mapbox.mapbox-3dbuildings-v1/14/1/2.glb')).status, 403);
       assert.equal((await endpoint.get('/mapbox/%764/mapbox.mapbox-streets-v8/1/0/0.vector.pbf')).status, 403);
       assert.equal(upstreamCalls('/v4/').length, 0);
     } finally {
       await endpoint.close();
+    }
+    const reporting = await setup({ allowlistMode: 'report' });
+    try {
+      const statuses = await sequence(
+        [
+          '/1.0/0/0.png',
+          '/%2B1/0/0.png',
+          '/1/0/0e0.png',
+          '/tilequery/-122.4,37.8.json',
+          '/-122.4,37.8,10/1/600x400.png',
+        ],
+        (tail) => reporting.get(`/mapbox/v4/mapbox.satellite${tail}`).then((response) => response.status),
+      );
+      assert.deepEqual(statuses.slice(0, 3), [403, 403, 403], 'tile coordinates Mapbox reads as numbers need a sku');
+      assert.deepEqual(
+        statuses.slice(3).map((status) => status === 403),
+        [false, false],
+        'other paths under a tile prefix do not',
+      );
+    } finally {
+      await reporting.close();
     }
     const subdomains = await setup({ allowedFetchSites: ['same-origin', 'same-site'] });
     try {
@@ -701,7 +883,12 @@ describe('map sessions', () => {
       assert.equal((await endpoint.get('/mapbox/map-sessions/v1')).status, 400);
       assert.equal((await endpoint.get('/mapbox/map-sessions/v1?sku=bad!')).status, 400);
       assert.equal((await request(`${endpoint.server.url}/mapbox/map-sessions/v1?sku=${sku(11)}`)).status, 401);
-      assert.equal(upstreamCalls('/map-sessions/').length, 0);
+      assert.equal(
+        (await endpoint.get(`/mapbox/MAP-SESSIONS/V1?sku=${sku(12)}`)).status,
+        403,
+        'only the exact path skips the rules',
+      );
+      assert.equal(upstreamCalls('/map-sessions/').length + upstreamCalls('/MAP-SESSIONS/').length, 0);
     } finally {
       await endpoint.close();
     }
@@ -771,6 +958,8 @@ describe('protocol edge cases', () => {
         'content-type': 'application/octet-stream',
         'content-range': `bytes ${start}-${end}/${body.length}`,
         'content-length': String(end - start + 1),
+        etag: '"layer"',
+        'cache-control': 'max-age=43200',
       });
       response.end(body.subarray(start, end + 1));
       return true;
@@ -793,8 +982,14 @@ describe('protocol edge cases', () => {
         (range) => endpoint.get(path, { range }),
       );
       assert.deepEqual(
-        [beyond?.status, beyond?.headers['content-range'], beyond?.body.length],
-        [416, `bytes */${body.length}`, 0],
+        [
+          beyond?.status,
+          beyond?.headers['content-range'],
+          beyond?.body.length,
+          beyond?.headers.etag,
+          beyond?.headers['cache-control'],
+        ],
+        [416, `bytes */${body.length}`, 0, undefined, 'no-store'],
       );
       const far = await endpoint.get(path, { range: `bytes=${body.length * 2}-` });
       assert.deepEqual(
@@ -842,11 +1037,11 @@ describe('protocol edge cases', () => {
           .catch(() => undefined),
       );
       assert.equal(lying?.status, 502);
-      assert.equal(short, undefined, 'the browser never sees a clean end to a short range');
+      assert.equal(short?.status, 502, 'a short range that fails before any byte is sent gets a clean 502');
       await until(() => endpoint.events.length === 2);
       assert.deepEqual(
-        endpoint.events.map((event) => event.type),
-        ['error', 'error'],
+        endpoint.events.map((event) => event.type === 'error' && event.status),
+        [502, 502],
       );
     } finally {
       await endpoint.close();
@@ -858,15 +1053,19 @@ describe('protocol edge cases', () => {
     const planted = Buffer.concat([Buffer.alloc(200_000, 5), Buffer.from(REAL_TOKEN), Buffer.alloc(200_000, 6)]);
     mock().use((_request, response, url) => {
       if (!url.pathname.endsWith('.glb')) return false;
-      response.writeHead(200, { 'content-type': 'application/octet-stream', 'content-encoding': 'br' });
-      response.end(zlib.brotliCompressSync(planted));
+      response.writeHead(200, { 'content-type': 'application/octet-stream', 'content-encoding': 'gzip' });
+      response.end(zlib.gzipSync(planted));
       return true;
     });
     try {
-      const response = await request(`${endpoint.server.url}/mapbox/3dtiles/v1/mapbox.buildings/14/1/2.glb`, {
-        headers: { authorization: 'User alice', 'accept-encoding': 'br' },
-      });
+      const response = await request(
+        `${endpoint.server.url}/mapbox/3dtiles/v1/mapbox.buildings/14/1/2.glb?sku=${sku(1)}`,
+        {
+          headers: { authorization: 'User alice', 'accept-encoding': 'gzip' },
+        },
+      );
       assert.deepEqual([response.status, response.headers['content-encoding']], [502, undefined]);
+      assert.match(response.text, /Unexpected response from Mapbox/);
       assert.ok(!REAL_TOKEN.split('.').some((segment) => segment.length >= 8 && response.raw.includes(segment)));
       await until(() => endpoint.events.length > 0);
       assert.deepEqual(
@@ -880,38 +1079,113 @@ describe('protocol edge cases', () => {
     }
   });
 
-  it('aborts compressed binary responses that hide data after the body or never produce any', async () => {
+  it('aborts compressed responses that expand far beyond any map content', async () => {
     const endpoint = await setup();
-    const hidden = Buffer.concat([
-      zlib.brotliCompressSync(Buffer.alloc(50_000, 1)),
-      zlib.brotliCompressSync(Buffer.from(REAL_TOKEN)),
-    ]);
-    const noOutput = Buffer.concat([
-      Buffer.from([0x78, 0x9c]),
-      Buffer.alloc(2_000_000, Buffer.from([0, 0, 0, 0xff, 0xff])),
-    ]);
+    const bomb = zlib.gzipSync(Buffer.alloc(80 * 1024 * 1024), { level: 1 });
     mock().use((_request, response, url) => {
-      const trailing = url.pathname.includes('/1/1/');
+      const text = url.pathname.includes('/1/1/');
       response.writeHead(200, {
-        'content-type': 'application/x-protobuf',
-        'content-encoding': trailing ? 'br' : 'deflate',
+        'content-type': text ? 'application/json' : 'application/x-protobuf',
+        'content-encoding': 'gzip',
       });
-      response.end(trailing ? hidden : noOutput);
+      response.end(bomb);
       return true;
     });
     try {
-      const received = await sequence([1, 2], (column) =>
-        endpoint.get(tile(60, column), { 'accept-encoding': 'br, deflate' }).then(
+      await sequence([1, 2], (column) => endpoint.get(tile(61, column), { 'accept-encoding': 'gzip' }).catch(ignore));
+      await until(() => endpoint.events.length === 2);
+      assert.deepEqual(
+        endpoint.events.map(
+          (event) =>
+            event.type === 'error' &&
+            event.error instanceof OversizedBodyError &&
+            event.error.name === 'OversizedBodyError',
+        ),
+        [true, true],
+      );
+    } finally {
+      await endpoint.close();
+    }
+  });
+
+  it('masks the start of a token at the end of any body, but not endings too short to guess from', async () => {
+    const endpoint = await setup();
+    const signature = REAL_TOKEN.split('.')[2] ?? '';
+    mock().use((_request, response, url) => {
+      if (!url.pathname.includes('/endings/')) return false;
+      const body = `{"a":"${signature.slice(0, Number(url.pathname.split('/').at(-1)))}`;
+      response.writeHead(200, { 'content-type': 'application/json', 'content-length': String(body.length) });
+      response.end(body);
+      return true;
+    });
+    try {
+      const [short, long] = await sequence(['7', '8'], (length) =>
+        endpoint.get(`/mapbox/styles/v1/endings/${length}`, { 'accept-encoding': 'identity' }),
+      );
+      assert.equal(short?.text, `{"a":"${signature.slice(0, 7)}`);
+      assert.equal(long?.text, `{"a":"${'x'.repeat(8)}`);
+    } finally {
+      await endpoint.close();
+    }
+  });
+
+  it('caps decompression well below what a hostile tile could expand to, and never re-compresses binary', async () => {
+    const endpoint = await setup();
+    const bomb = zlib.gzipSync(Buffer.alloc(30 * 1024 * 1024));
+    mock().use((_request, response, url) => {
+      if (!url.pathname.includes('/1/7/')) return false;
+      response.writeHead(200, { 'content-type': 'application/x-protobuf', 'content-encoding': 'gzip' });
+      response.end(url.pathname.includes('/1/7/1') ? bomb : zlib.gzipSync(TILE_BYTES));
+      return true;
+    });
+    try {
+      const plain = await endpoint.get(tile(62, 7), { 'accept-encoding': 'br' });
+      assert.deepEqual(
+        [plain.headers['content-encoding'], Buffer.from(plain.raw).equals(TILE_BYTES)],
+        [undefined, true],
+      );
+      await endpoint.get(tile(63, 7).replace('/1/7/0', '/1/7/1'), { 'accept-encoding': 'gzip' }).catch(ignore);
+      await until(() => endpoint.events.length === 2);
+      const failed = endpoint.events.at(-1);
+      assert.ok(failed?.type === 'error' && failed.error instanceof OversizedBodyError);
+    } finally {
+      await endpoint.close();
+    }
+  });
+
+  it('aborts compressed binary responses that hide data after the body or never produce any', async () => {
+    const endpoint = await setup();
+    const bodies = {
+      1: Buffer.concat([zlib.gzipSync(Buffer.alloc(50_000, 1)), Buffer.from('harmless trailing bytes')]),
+      2: Buffer.concat([zlib.gzipSync(Buffer.alloc(50_000, 1)), Buffer.from(REAL_TOKEN)]),
+      3: Buffer.concat([
+        Buffer.from([0x1f, 0x8b, 0x08, 0, 0, 0, 0, 0, 0, 3]),
+        Buffer.alloc(2_000_000, Buffer.from([0, 0, 0, 0xff, 0xff])),
+      ]),
+    };
+    mock().use((_request, response, url) => {
+      const column = Number(url.pathname.split('/')[4]) as 1 | 2 | 3;
+      response.writeHead(200, { 'content-type': 'application/x-protobuf', 'content-encoding': 'gzip' });
+      response.end(bodies[column]);
+      return true;
+    });
+    try {
+      const received = await sequence([1, 2, 3], (column) =>
+        endpoint.get(tile(60, column), { 'accept-encoding': 'gzip' }).then(
           ({ raw }) => raw.length,
           () => 0,
         ),
       );
-      assert.ok(received.every((length) => length < noOutput.length));
-      await until(() => endpoint.events.length === 2);
-      const [trailing, unproductive] = endpoint.events.map((event) =>
+      assert.ok(
+        received.every((length) => length < 1_000),
+        String(received),
+      );
+      await until(() => endpoint.events.length === 3);
+      const [trailing, token, unproductive] = endpoint.events.map((event) =>
         event.type === 'error' ? event.error : undefined,
       );
-      assert.ok(trailing instanceof TrailingDataError && unproductive instanceof UnproductiveBodyError);
+      assert.match(String(trailing), /incorrect header check/);
+      assert.ok(token instanceof TokenInBodyError && unproductive instanceof UnproductiveBodyError);
     } finally {
       await endpoint.close();
     }
@@ -1081,7 +1355,7 @@ describe('protocol edge cases', () => {
     }
   });
 
-  it('ends a response nobody reads once timeoutMs passes, with one error event', async () => {
+  it('ends a response nobody reads after four times timeoutMs, as the browser giving up', async () => {
     const events: MapboxEvent[] = [];
     const endpoint = createMapboxHandler({
       accessToken: REAL_TOKEN,
@@ -1093,11 +1367,312 @@ describe('protocol edge cases', () => {
     });
     const response = await endpoint.handleRequest(new Request(`https://app.example.com${tile(90, 0)}`));
     assert.equal(response.status, 200);
-    await until(() => events.length > 0, 2000);
+    await wait(1_200);
+    assert.equal(events.length, 0, 'a slow browser gets four times timeoutMs');
+    await until(() => events.length > 0, 4_000);
     assert.deepEqual(
-      events.map((event) => event.type),
-      ['error'],
+      events.map((event) => event.type === 'cancelled' && event.stage),
+      ['streaming'],
     );
+    const failure = await response.arrayBuffer().catch((error: Error) => error);
+    assert.deepEqual(
+      failure instanceof Error && [failure.name, (failure as NodeJS.ErrnoException).code],
+      ['AbortError', 'ERR_STREAM_PREMATURE_CLOSE'],
+      'frameworks treat it as a cancellation: Next.js by its name, Hono by its code',
+    );
+  });
+
+  it('reports as cancelled bytes only what was written to the response', async (context) => {
+    const bodyBytes = 8_000_000;
+    mock().use((_request, response, url) => {
+      if (!url.pathname.includes('/counted-reader/')) return false;
+      response.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': String(bodyBytes) });
+      response.end(Buffer.alloc(bodyBytes, 3));
+      return true;
+    });
+    const events: MapboxEvent[] = [];
+    const endpoint = createMapboxHandler({
+      accessToken: REAL_TOKEN,
+      upstream: mock().url,
+      timeoutMs: 200,
+      authorize: () => true,
+      allow: ['/v4/**'],
+      requireSku: false,
+      onEvent: (event) => events.push(event),
+    });
+    const writes: { calls: readonly { arguments: readonly unknown[] }[] }[] = [];
+    const server = http.createServer((request, response) => {
+      writes.push(context.mock.method(response, 'write').mock);
+      endpoint.middleware(request, response);
+    });
+    const client = net.connect(await listenOn(server), '127.0.0.1').on('error', ignore);
+    try {
+      client.write('GET /mapbox/v4/counted-reader/1/0/0.vector.pbf HTTP/1.1\r\nHost: app.example.com\r\n\r\n');
+      client.pause();
+      await until(() => events.length === 1, 5_000);
+      const written = writes
+        .flatMap((spy) => spy.calls)
+        .reduce((total, call) => total + ((call.arguments[0] as Buffer | undefined)?.length ?? 0), 0);
+      const [event] = events;
+      assert.equal(event?.type, 'cancelled');
+      assert.equal(event?.type === 'cancelled' && event.bytes, written);
+    } finally {
+      client.destroy();
+      server.close();
+    }
+  });
+
+  it('cuts off a response a browser stopped reading without an error frameworks would log', async () => {
+    const bodyBytes = 40_000_000;
+    mock().use((_request, response, url) => {
+      if (!url.pathname.includes('/stopped-reader/')) return false;
+      response.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': String(bodyBytes) });
+      response.end(Buffer.alloc(bodyBytes, 3));
+      return true;
+    });
+    const events: MapboxEvent[] = [];
+    const endpoint = createMapboxHandler({
+      accessToken: REAL_TOKEN,
+      upstream: mock().url,
+      timeoutMs: 100,
+      authorize: () => true,
+      allow: ['/v4/**'],
+      requireSku: false,
+      onEvent: (event) => events.push(event),
+    });
+    const path = '/mapbox/v4/stopped-reader/1/0/0.vector.pbf';
+    const socketErrors: Error[] = [];
+    const plain = http.createServer((request, response) => {
+      request.socket.on('error', (error) => socketErrors.push(error));
+      endpoint.middleware(request, response);
+    });
+    const multiplexed = http2.createServer(endpoint.middleware);
+    const listening = async (server: net.Server) => {
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      return (server.address() as net.AddressInfo).port;
+    };
+    const [plainPort, multiplexedPort] = [await listening(plain), await listening(multiplexed)];
+    const client = net.connect(plainPort, '127.0.0.1').on('error', ignore);
+    const session = http2.connect(`http://127.0.0.1:${multiplexedPort}`).on('error', ignore);
+    try {
+      client.write(`GET ${path} HTTP/1.1\r\nHost: app.example.com\r\n\r\n`);
+      client.pause();
+      const stream = session.request({ ':path': path }).on('error', ignore);
+      stream.pause();
+      await until(() => events.length === 2, 5_000);
+      await until(() => stream.closed, 2_000);
+      assert.deepEqual(
+        events.map((event) => event.type === 'cancelled' && event.stage),
+        ['streaming', 'streaming'],
+      );
+      assert.equal(socketErrors.length, 0);
+      assert.equal(stream.rstCode, http2.constants.NGHTTP2_CANCEL);
+    } finally {
+      client.destroy();
+      session.destroy();
+      plain.close();
+      multiplexed.close();
+    }
+  });
+
+  it('fails a response Mapbox stops sending after timeoutMs, however much the browser took before', async () => {
+    mock().use((_request, response, url) => {
+      if (!url.pathname.includes('/goes-quiet/')) return false;
+      response.writeHead(200, { 'content-type': 'application/octet-stream' });
+      response.write(Buffer.alloc(1_024, 1));
+      return true;
+    });
+    const events: MapboxEvent[] = [];
+    const endpoint = createMapboxHandler({
+      accessToken: REAL_TOKEN,
+      upstream: mock().url,
+      timeoutMs: 400,
+      authorize: () => true,
+      allow: ['/v4/**'],
+      requireSku: false,
+      onEvent: (event) => events.push(event),
+    });
+    const started = performance.now();
+    const response = await endpoint.handleRequest(
+      new Request('https://app.example.com/mapbox/v4/goes-quiet/1/0/0.vector.pbf'),
+    );
+    await response.arrayBuffer().catch(ignore);
+    const elapsed = performance.now() - started;
+    await until(() => events.length === 1);
+    assert.equal(events[0]?.type, 'error');
+    assert.ok(elapsed < 700, `failed after ${Math.round(elapsed)} ms`);
+  });
+
+  it('cancels a browser that stopped reading after four times timeoutMs, not later', async () => {
+    const bodyBytes = 40_000_000;
+    mock().use((_request, response, url) => {
+      if (!url.pathname.includes('/paused-reader/')) return false;
+      response.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': String(bodyBytes) });
+      response.end(Buffer.alloc(bodyBytes, 3));
+      return true;
+    });
+    const events: MapboxEvent[] = [];
+    const endpoint = createMapboxHandler({
+      accessToken: REAL_TOKEN,
+      upstream: mock().url,
+      timeoutMs: 500,
+      authorize: () => true,
+      allow: ['/v4/**'],
+      requireSku: false,
+      onEvent: (event) => events.push(event),
+    });
+    const server = http.createServer(endpoint.middleware);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const client = net.connect((server.address() as net.AddressInfo).port, '127.0.0.1').on('error', ignore);
+    try {
+      const started = performance.now();
+      client.write('GET /mapbox/v4/paused-reader/1/0/0.vector.pbf HTTP/1.1\r\nHost: app.example.com\r\n\r\n');
+      client.pause();
+      await until(() => events.length === 1, 5_000);
+      const elapsed = performance.now() - started;
+      assert.equal(events[0]?.type, 'cancelled');
+      assert.ok(elapsed > 1_900 && elapsed < 2_350, `cancelled after ${Math.round(elapsed)} ms`);
+    } finally {
+      client.destroy();
+      server.close();
+    }
+  });
+
+  it('cancels a stopped browser after four times timeoutMs behind an HTTP/2 server too', async () => {
+    const bodyBytes = 40_000_000;
+    mock().use((_request, response, url) => {
+      if (!url.pathname.includes('/paused-h2-reader/')) return false;
+      response.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': String(bodyBytes) });
+      response.end(Buffer.alloc(bodyBytes, 3));
+      return true;
+    });
+    const events: MapboxEvent[] = [];
+    const endpoint = createMapboxHandler({
+      accessToken: REAL_TOKEN,
+      upstream: mock().url,
+      timeoutMs: 500,
+      authorize: () => true,
+      allow: ['/v4/**'],
+      requireSku: false,
+      onEvent: (event) => events.push(event),
+    });
+    const server = http2.createServer(endpoint.middleware);
+    const session = http2.connect(`http://127.0.0.1:${await listenOn(server)}`).on('error', ignore);
+    try {
+      const started = performance.now();
+      session.request({ ':path': '/mapbox/v4/paused-h2-reader/1/0/0.vector.pbf' }).on('error', ignore).pause();
+      await until(() => events.length === 1, 5_000);
+      const elapsed = performance.now() - started;
+      assert.equal(events[0]?.type, 'cancelled');
+      assert.ok(elapsed > 1_900 && elapsed < 2_350, `cancelled after ${Math.round(elapsed)} ms`);
+    } finally {
+      session.destroy();
+      server.close();
+    }
+  });
+
+  it('reports an empty body nobody reads as cancelled, like any other unread body', async () => {
+    mock().use((_request, response, url) => {
+      if (!url.pathname.includes('/empty-unread/')) return false;
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end();
+      return true;
+    });
+    const events: MapboxEvent[] = [];
+    const endpoint = createMapboxHandler({
+      accessToken: REAL_TOKEN,
+      upstream: mock().url,
+      timeoutMs: 200,
+      authorize: () => true,
+      allow: ['/styles/**'],
+      onEvent: (event) => events.push(event),
+    });
+    const response = await endpoint.handleRequest(
+      new Request('https://app.example.com/mapbox/styles/v1/empty-unread/style'),
+    );
+    assert.equal(response.status, 200);
+    await until(() => events.length === 1, 5_000);
+    assert.deepEqual(
+      events.map((event) => event.type === 'cancelled' && event.stage),
+      ['streaming'],
+    );
+  });
+
+  it('cancels a stopped browser even while Mapbox keeps trickling data', async () => {
+    mock().use((_request, response, url) => {
+      if (!url.pathname.includes('/trickle/')) return false;
+      response.writeHead(200, { 'content-type': 'application/octet-stream' });
+      const timer = setInterval(() => response.write(Buffer.alloc(1_024, 1)), 100);
+      response.on('close', () => clearInterval(timer));
+      return true;
+    });
+    const events: MapboxEvent[] = [];
+    const endpoint = createMapboxHandler({
+      accessToken: REAL_TOKEN,
+      upstream: mock().url,
+      timeoutMs: 300,
+      authorize: () => true,
+      allow: ['/v4/**'],
+      requireSku: false,
+      onEvent: (event) => events.push(event),
+    });
+    const started = performance.now();
+    const response = await endpoint.handleRequest(
+      new Request('https://app.example.com/mapbox/v4/trickle/1/0/0.vector.pbf'),
+    );
+    assert.equal(response.status, 200);
+    await until(() => events.length === 1, 10_000);
+    const elapsed = performance.now() - started;
+    assert.deepEqual(
+      events.map((event) => event.type === 'cancelled' && event.stage),
+      ['streaming'],
+    );
+    assert.ok(elapsed < 3_000, `cancelled after ${Math.round(elapsed)} ms`);
+  });
+
+  it('keeps serving a browser on a slow link that reads the whole time', async () => {
+    const bodyBytes = 1_200_000;
+    mock().use((_request, response, url) => {
+      if (!url.pathname.includes('/slow-link/')) return false;
+      response.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': String(bodyBytes) });
+      response.end(Buffer.alloc(bodyBytes, 3));
+      return true;
+    });
+    const events: MapboxEvent[] = [];
+    const endpoint = createMapboxHandler({
+      accessToken: REAL_TOKEN,
+      upstream: mock().url,
+      timeoutMs: 200,
+      authorize: () => true,
+      allow: ['/v4/**'],
+      requireSku: false,
+      onEvent: (event) => events.push(event),
+    });
+    const path = join(tmpdir(), `mapbox-secure-slow-${process.pid}-${Date.now()}.sock`);
+    const server = http.createServer(endpoint.middleware);
+    await new Promise<void>((resolve) => server.listen(path, resolve));
+    try {
+      const received = await new Promise<number>((resolve) => {
+        const tally = { bytes: 0 };
+        const socket = net.connect(path, () => {
+          socket.write('GET /mapbox/v4/slow-link/1.bin HTTP/1.1\r\nHost: app.example.com\r\nConnection: close\r\n\r\n');
+        });
+        socket.pause();
+        socket.on('close', () => resolve(tally.bytes)).on('error', ignore);
+        const sip = (): void => {
+          const chunk: Buffer | null = socket.read(15_000) ?? socket.read();
+          tally.bytes += chunk?.length ?? 0;
+          if (!socket.destroyed) setTimeout(sip, 50);
+        };
+        sip();
+      });
+      await until(() => events.length === 1);
+      assert.equal(events[0]?.type, 'completed');
+      assert.ok(received > bodyBytes, `the browser got ${received} bytes`);
+    } finally {
+      server.closeAllConnections();
+      await new Promise((resolve) => server.close(resolve));
+    }
   });
 
   it('serves behind an HTTP/2 server without choking on pseudo-headers', async () => {
@@ -1121,5 +1696,542 @@ describe('protocol edge cases', () => {
       session.destroy();
       await closeServer(server);
     }
+  });
+});
+
+describe('paths, caching and reported errors', () => {
+  it('treats one trailing slash as no slash, so redirects to slashed URLs keep working', async () => {
+    const endpoint = await setup();
+    try {
+      const statuses = await sequence(
+        [
+          '/mapbox/styles/v1/mapbox/streets-v12/',
+          `/mapbox/map-sessions/v1/?sku=${sku(3)}`,
+          '/mapbox/styles/v1/mapbox/',
+          '/mapbox/styles/v1/mapbox/streets-v12//',
+        ],
+        async (path) => (await endpoint.get(path)).status,
+      );
+      assert.deepEqual(statuses, [200, 200, 403, 400]);
+      assert.deepEqual(
+        mock().requests.map((call) => call.path),
+        ['/styles/v1/mapbox/streets-v12', '/map-sessions/v1'],
+      );
+    } finally {
+      await endpoint.close();
+    }
+  });
+
+  it("routes TileJSON's absolute 3D tile URLs through the endpoint, as GL JS does for mapbox:// ones", async () => {
+    const endpoint = await setup();
+    const tilejson = (token: string) =>
+      JSON.stringify({
+        tiles: [
+          `http://a.tiles.mapbox.com/3dtiles/v1/mapbox.mapbox-3d-events/{z}/{x}/{y}.glb?access_token=${token}`,
+          `https://b.tiles.mapbox.com/3dtiles/v1/mapbox.mapbox-3d-events/{z}/{x}/{y}.glb?access_token=${token}&worldview=US`,
+          `https://a.tiles.mapbox.com/v4/mapbox.mapbox-streets-v8/{z}/{x}/{y}.vector.pbf?access_token=${token}`,
+          `https://api.mapbox.cn/3dtiles/v1/mapbox.mapbox-3d-events/{z}/{x}/{y}.glb?access_token=${token}`,
+        ],
+      });
+    mock().use((_request, response, url) => {
+      if (!url.pathname.endsWith('.json')) return false;
+      const body = Buffer.from(tilejson(url.searchParams.get('access_token') ?? ''));
+      const gzip = url.pathname.includes('gzipped');
+      response.writeHead(200, {
+        'content-type': 'application/json',
+        etag: '"tilejson"',
+        ...(gzip ? { 'content-encoding': 'gzip' } : { 'content-length': String(body.length) }),
+      });
+      response.end(gzip ? zlib.gzipSync(body) : body);
+      return true;
+    });
+    try {
+      const responses = await sequence(['mapbox.mapbox-3d-events', 'mapbox.gzipped-events'], (tileset) =>
+        endpoint.get(`/mapbox/v4/${tileset}.json?language=fr`),
+      );
+      responses.forEach((response) => {
+        const { tiles } = JSON.parse(response.text) as { tiles: string[] };
+        assert.deepEqual(tiles.slice(0, 2), [
+          'mapbox://3dtiles/mapbox.mapbox-3d-events/{z}/{x}/{y}.glb',
+          'mapbox://3dtiles/mapbox.mapbox-3d-events/{z}/{x}/{y}.glb?worldview=US',
+        ]);
+        assert.match(tiles[2] ?? '', /^https:\/\/a\.tiles\.mapbox\.com\/v4\/.*access_token=pk\.x+\.x+$/);
+        assert.equal(tiles[3], 'mapbox://3dtiles/mapbox.mapbox-3d-events/{z}/{x}/{y}.glb');
+        assert.equal(response.headers['content-length'], undefined);
+        assert.equal(response.headers.etag, 'W/"tilejson"');
+      });
+    } finally {
+      await endpoint.close();
+    }
+  });
+
+  it('rewrites TileJSON in linear time, and leaves documents that are not JSON alone', async () => {
+    const rewrite = async (text: string) =>
+      (await buffer(Readable.from([Buffer.from(text)]).pipe(rewriteThreeDTileUrls()))).toString('utf8');
+    const hostile = JSON.stringify({ tiles: [`${'https://a.mapbox.com/3dtiles/v1/'.repeat(16_000)} `] });
+    const started = performance.now();
+    assert.equal(await rewrite(hostile), hostile);
+    const elapsed = performance.now() - started;
+    assert.ok(elapsed < 2_000, `a 512 KB TileJSON took ${Math.round(elapsed)} ms`);
+    const broken = '{"tiles":["https://a.tiles.mapbox.com/3dtiles/v1/x/{z}/{x}/{y}.glb"]';
+    assert.equal(await rewrite(broken), broken);
+    const latin1 = Buffer.from([...Buffer.from('{"name":"caf'), 0xe9, 0xff, 0x80, ...Buffer.from('"}')]);
+    assert.deepEqual(await buffer(Readable.from([latin1]).pipe(rewriteThreeDTileUrls())), latin1);
+  });
+
+  it('keeps Mapbox freshness, capping what is left of it at 30 days', async (context) => {
+    const endpoint = await setup();
+    const zone = process.env.TZ;
+    process.env.TZ = 'Asia/Tokyo';
+    context.after(() => {
+      if (zone === undefined) delete process.env.TZ;
+      else process.env.TZ = zone;
+    });
+    const date = new Date('2026-01-01T00:00:00Z');
+    context.mock.timers.enable({ apis: ['Date'], now: date });
+    const later = (seconds: number) => new Date(date.getTime() + seconds * 1000).toUTCString();
+    const year = 'max-age=31536000';
+    const cases: Record<string, Record<string, string>> = {
+      '1': { 'cache-control': 'public', expires: later(3_600), age: '120' },
+      '2': { 'cache-control': 'public', expires: later(400 * 86_400), age: '120' },
+      '3': { 'cache-control': 'public', expires: 'never', age: '120' },
+      '4': { 'cache-control': year, age: '12388558' },
+      '5': { 'cache-control': year, age: 'abc' },
+      '6': { 'cache-control': 'public', 'last-modified': later(-730 * 86_400), age: '120' },
+      '7': { 'cache-control': 'max-age=abc', expires: later(3_600) },
+      '8': { 'last-modified': later(-730 * 86_400) },
+      '9': { 'cache-control': 'max-age=43200' },
+      '10': { 'cache-control': 'must-revalidate', 'last-modified': later(-730 * 86_400) },
+      '11': { pragma: 'no-cache', 'last-modified': later(-730 * 86_400) },
+      '12': { 'cache-control': 'max-age=600', vary: '*' },
+      '13': { 'cache-control': 'max-age=2592000, stale-while-revalidate=31536000, stale-if-error=18000' },
+      '14': { 'cache-control': 'max-age=60, stale-while-revalidate=abc' },
+      '15': { 'cache-control': year, date: later(-100 * 86_400) },
+      '16': { 'cache-control': 'max-age=600', pragma: 'no-cache' },
+      '17': { 'cache-control': 'max-age=600', vary: 'Accept-Encoding, *' },
+      '18': { 'cache-control': 'no-store, max-age=60' },
+      '19': { 'cache-control': 'max-age="60"' },
+      '20': { 'cache-control': 'max-age=60, stale-while-revalidate="30"' },
+      '21': { 'cache-control': 'public', expires: '2027' },
+      '22': { 'cache-control': 'public', expires: 'Thu Jan  1 01:00:00 2026' },
+      '23': { 'cache-control': 'public', expires: 'Thursday, 01-Jan-26 02:00:00 GMT' },
+      '24': { 'cache-control': 'public', 'last-modified': '2024-01-01' },
+      '25': { 'cache-control': 'private="set-cookie, x-foo", max-age=60' },
+      '26': { 'cache-control': 'no-cache="foo, max-age=100' },
+      '27': { 'cache-control': 'no-cache="a\\"b", max-age=100' },
+    };
+    mock().use((_request, response, url) => {
+      const headers = cases[url.pathname.split('/').at(-2) ?? ''];
+      if (headers === undefined) return false;
+      const status = { '8': 503, '9': 404, '18': 404 }[url.pathname.split('/').at(-2) ?? ''] ?? 200;
+      response.writeHead(status, { 'content-type': 'application/x-protobuf', date: date.toUTCString(), ...headers });
+      response.end(TILE_BYTES);
+      return true;
+    });
+    try {
+      const responses = await sequence(
+        [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27],
+        (index) => endpoint.get(tile(index)),
+      );
+      assert.deepEqual(
+        responses.map(({ headers }) => [headers['cache-control'], headers.expires, headers.age]),
+        [
+          ['private, max-age=3600', undefined, '120'],
+          ['private, max-age=2592120', undefined, '120'],
+          ['private, max-age=0', undefined, '120'],
+          ['private, max-age=14980558', undefined, '12388558'],
+          ['private, max-age=2592000', undefined, '0'],
+          ['private, max-age=2592120', undefined, '120'],
+          ['private, max-age=0', undefined, '0'],
+          ['private, no-cache', undefined, '0'],
+          ['private, no-cache', undefined, '0'],
+          ['private, must-revalidate', undefined, '0'],
+          ['private, no-cache', undefined, '0'],
+          ['private, no-cache', undefined, '0'],
+          ['private, max-age=2592000, stale-while-revalidate=2592000, stale-if-error=18000', undefined, '0'],
+          ['private, max-age=60', undefined, '0'],
+          ['private, max-age=11232000', undefined, '0'],
+          ['private, no-cache', undefined, '0'],
+          ['private, no-cache', undefined, '0'],
+          ['private, no-store', undefined, '0'],
+          ['private, max-age=0', undefined, '0'],
+          ['private, max-age=60', undefined, '0'],
+          ['private, max-age=0', undefined, '0'],
+          ['private, max-age=3600', undefined, '0'],
+          ['private, max-age=7200', undefined, '0'],
+          ['private, max-age=0', undefined, '0'],
+          ['private, max-age=60', undefined, '0'],
+          ['private, no-cache', undefined, '0'],
+          ['private, no-cache="a\\"b", max-age=100', undefined, '0'],
+        ],
+      );
+      assert.ok(
+        responses
+          .filter((_response, index) => index !== 14)
+          .every(({ headers }) => headers.date === date.toUTCString()),
+        'Date passes through',
+      );
+    } finally {
+      await endpoint.close();
+    }
+  });
+
+  it("answers a 304 with the validators the browser's cached copy has", async () => {
+    const endpoint = await setup();
+    mock().use((request, response, url) => {
+      if (request.headers['if-none-match'] === undefined) return false;
+      const variants: Record<string, Record<string, string>> = {
+        bare: { age: '100' },
+        long: { 'cache-control': 'max-age=31536000' },
+        expires: { expires: new Date(Date.now() + 3_600_000).toUTCString() },
+        encoded: { 'cache-control': 'max-age=60', 'content-encoding': 'gzip' },
+        unfresh: {
+          'cache-control': 'public',
+          'last-modified': new Date(Date.now() - 2 * 365 * 86_400_000).toUTCString(),
+        },
+        brotli: { 'cache-control': 'max-age=60', 'content-encoding': 'br' },
+        ranged: { 'cache-control': 'max-age=60', 'content-range': 'bytes 0-1/2' },
+      };
+      const extra = variants[url.pathname.split('/').at(-1) ?? ''] ?? { 'cache-control': 'max-age=60' };
+      response.writeHead(304, { etag: '"style-etag"', ...extra });
+      response.end();
+      return true;
+    });
+    try {
+      const style = '/mapbox/styles/v1/mapbox/streets-v12';
+      const weak = await endpoint.get(style, { 'if-none-match': 'W/"style-etag"', 'accept-encoding': 'br' });
+      const strong = await endpoint.get(style, { 'if-none-match': '"style-etag"' });
+      assert.deepEqual(
+        [weak.status, weak.headers.etag, weak.headers.vary, weak.headers.age],
+        [304, 'W/"style-etag"', 'accept-encoding', undefined],
+      );
+      assert.deepEqual(
+        [strong.status, strong.headers.etag, strong.headers.vary],
+        [304, '"style-etag"', 'accept-encoding'],
+      );
+      const bare = await endpoint.get('/mapbox/styles/v1/mapbox/bare', { 'if-none-match': '"style-etag"' });
+      assert.deepEqual(
+        [bare.status, bare.headers['cache-control'], bare.headers.age],
+        [304, undefined, undefined],
+        "a 304 without Cache-Control keeps the browser's stored freshness and age",
+      );
+      const [long, expires] = await sequence(['long', 'expires'], (name) =>
+        endpoint.get(`/mapbox/styles/v1/mapbox/${name}`, { 'if-none-match': '"style-etag"' }),
+      );
+      assert.deepEqual(
+        [long?.headers['cache-control'], long?.headers.age],
+        ['private, max-age=2592000', '0'],
+        'a capped 304 resets the stored age, so the cap counts from now',
+      );
+      assert.equal(expires?.headers['cache-control'], undefined, 'a 304 with only Expires keeps the stored max-age');
+      const encoded = await endpoint.get('/mapbox/styles/v1/mapbox/encoded', {
+        'if-none-match': '"style-etag"',
+        'accept-encoding': 'br',
+      });
+      assert.deepEqual(
+        [encoded.status, encoded.headers['content-encoding'], encoded.headers.etag],
+        [304, undefined, '"style-etag"'],
+        'a 304 has no body to label, and keeps the validator the browser sent',
+      );
+      const [unfresh, brotli, ranged] = await sequence(['unfresh', 'brotli', 'ranged'], (name) =>
+        endpoint.get(`/mapbox/styles/v1/mapbox/${name}`, { 'if-none-match': '"style-etag"' }),
+      );
+      assert.deepEqual(
+        [unfresh?.status, unfresh?.headers['cache-control']],
+        [304, undefined],
+        'a 304 without freshness keeps the capped freshness the browser stored',
+      );
+      assert.deepEqual(
+        [brotli?.status, ranged?.status],
+        [304, 304],
+        'headers describing a body never turn a 304 into an error',
+      );
+    } finally {
+      await endpoint.close();
+    }
+  });
+
+  it('refuses transfer codings other than chunked, which would hide the token from scrubbing', async () => {
+    const compressed = zlib.gzipSync(Buffer.from(JSON.stringify({ tiles: [`?access_token=${REAL_TOKEN}`] })));
+    const upstream = net.createServer((socket) => {
+      socket.on('error', ignore).once('data', () => {
+        socket.end(
+          Buffer.concat([
+            Buffer.from(
+              'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: gzip, chunked\r\n\r\n',
+            ),
+            Buffer.from(`${compressed.length.toString(16)}\r\n`),
+            compressed,
+            Buffer.from('\r\n0\r\n\r\n'),
+          ]),
+        );
+      });
+    });
+    const port = await listenOn(upstream);
+    const events: MapboxEvent[] = [];
+    const endpoint = createMapboxHandler({
+      accessToken: REAL_TOKEN,
+      upstream: `http://127.0.0.1:${port}`,
+      http2: false,
+      authorize: () => true,
+      allow: ['/v4/**'],
+      onEvent: (event) => events.push(event),
+    });
+    try {
+      const response = await endpoint.handleRequest(new Request('https://app.example.com/mapbox/v4/x.json'));
+      const body = Buffer.from(await response.arrayBuffer());
+      assert.equal(response.status, 502);
+      assert.ok(!body.includes(compressed.subarray(10, 40)));
+      await until(() => events.length === 1);
+      assert.match(String(events[0]?.type === 'error' && events[0].error), /transfer-encoding "gzip, chunked"/);
+    } finally {
+      await closeServer(upstream);
+    }
+  });
+
+  it("never hands the app Mapbox's raw parse errors, which can quote the token", async () => {
+    const body = Buffer.from(JSON.stringify({ tiles: [`?access_token=${REAL_TOKEN}`] }));
+    const upstream = net.createServer((socket) => {
+      socket.on('error', ignore).once('data', () => {
+        const opening = Buffer.from(`{"padding":"${'x'.repeat(4_000)}",`);
+        socket.write(
+          Buffer.concat([
+            Buffer.from('HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n'),
+            Buffer.from(`${opening.length.toString(16)}\r\n`),
+            opening,
+            Buffer.from('\r\n'),
+          ]),
+        );
+        setTimeout(() => {
+          socket.end(Buffer.concat([Buffer.from(`${body.length.toString(16)}\r\n`), body, Buffer.from('\r\nzz\r\n')]));
+        }, 50);
+      });
+    });
+    const port = await listenOn(upstream);
+    const endpoint = createMapboxHandler({
+      accessToken: REAL_TOKEN,
+      upstream: `http://127.0.0.1:${port}`,
+      http2: false,
+      authorize: () => true,
+      allow: ['/styles/**'],
+      requireSku: false,
+    });
+    const clientErrors: unknown[] = [];
+    const server = http.createServer(endpoint.middleware).on('clientError', (error) => clientErrors.push(error));
+    const seen = (value: unknown, depth = 0): boolean =>
+      Buffer.isBuffer(value) || typeof value === 'string'
+        ? value.includes(REAL_TOKEN)
+        : depth < 6 &&
+          typeof value === 'object' &&
+          value !== null &&
+          Reflect.ownKeys(value).some((key) => seen(Reflect.get(value, key), depth + 1));
+    try {
+      const response = await endpoint.handleRequest(
+        new Request('https://app.example.com/mapbox/styles/v1/mapbox/streets-v12', {
+          headers: { 'accept-encoding': 'identity' },
+        }),
+      );
+      const failure = await response.arrayBuffer().catch((error: unknown) => error);
+      assert.ok(failure instanceof Error && !seen(failure), 'the web stream fails with a generic error');
+      const front = await listenOn(server);
+      await fetch(`http://127.0.0.1:${front}/mapbox/styles/v1/mapbox/streets-v12`, {
+        headers: { 'accept-encoding': 'identity' },
+      })
+        .then((answer) => answer.arrayBuffer())
+        .catch(ignore);
+      await wait(50);
+      assert.ok(!clientErrors.some(seen), 'the server sees no raw parse error');
+    } finally {
+      server.close();
+      await closeServer(upstream);
+    }
+  });
+
+  it('never serves Mapbox script, so JSONP cannot run on the app origin', async () => {
+    const endpoint = await setup();
+    mock().use((_request, response, url) => {
+      if (!url.pathname.endsWith('.grid.json')) return false;
+      const listed = url.pathname.includes('mapbox.listed');
+      response.writeHead(200, {
+        'content-type': listed ? 'text/plain, text/javascript' : 'text/javascript; charset=utf-8',
+      });
+      response.end("/**/ typeof alert === 'function' && alert({});");
+      return true;
+    });
+    try {
+      const jsonp = await endpoint.get(
+        `/mapbox/v4/mapbox.mapbox-streets-v8/1/0/0.grid.json?sku=${sku(1)}&callback=alert`,
+      );
+      assert.equal(jsonp.status, 502);
+      const listed = await endpoint.get(`/mapbox/v4/mapbox.listed/1/0/0.grid.json?sku=${sku(2)}`);
+      assert.equal(listed.status, 502, 'browsers run the last type in a list, so any script type is refused');
+      const call = upstreamCalls('/v4/').find((candidate) => candidate.path.endsWith('.grid.json'));
+      assert.ok(call !== undefined && call.query.get('callback') === null, 'callback is never forwarded');
+    } finally {
+      await endpoint.close();
+    }
+  });
+
+  it('reads the token a request presents the same way for every caller, refusing repeated token parameters', async () => {
+    const seen: unknown[] = [];
+    const endpoint = await setup({
+      authorize: (info) => {
+        seen.push(info.clientToken);
+        return { id: 'alice', plan: 'free' };
+      },
+    });
+    try {
+      const withEmptyHeader = await endpoint.get(`${tile(1)}&access_token=pk.someone.signature`, {
+        'x-mapbox-secure-token': '',
+      });
+      assert.deepEqual([withEmptyHeader.status, seen], [200, [undefined]], 'an empty header is the presented token');
+      const [repeatedToken, repeatedSku] = await sequence(
+        [`${tile(2)}&access_token=pk.a.b&access_token=pk.c.d`, `${tile(3)}&sku=${sku(4)}`],
+        (path) => endpoint.get(path),
+      );
+      assert.deepEqual([repeatedToken?.status, repeatedSku?.status], [400, 400]);
+    } finally {
+      await endpoint.close();
+    }
+  });
+
+  it('releases a compressed tile one upstream chunk behind, not two', async () => {
+    const endpoint = await setup();
+    const compressed = zlib.gzipSync(randomBytes(48_000));
+    const third = Math.floor(compressed.length / 3);
+    const finish = Promise.withResolvers<void>();
+    mock().use((_request, response, url) => {
+      if (!url.pathname.endsWith('.glb')) return false;
+      response.writeHead(200, { 'content-type': 'application/octet-stream', 'content-encoding': 'gzip' });
+      response.write(compressed.subarray(0, third));
+      setTimeout(() => response.write(compressed.subarray(third, 2 * third)), 30);
+      void finish.promise.then(() => response.end(compressed.subarray(2 * third)));
+      return true;
+    });
+    const received = { bytes: 0 };
+    try {
+      const done = new Promise<number>((resolve, reject) => {
+        http
+          .get(
+            `${endpoint.server.url}/mapbox/3dtiles/v1/mapbox.buildings/14/1/2.glb?sku=${sku(1)}`,
+            { headers: { authorization: 'User alice', 'accept-encoding': 'gzip' } },
+            (response) => {
+              response.on('data', (chunk: Buffer) => {
+                received.bytes += chunk.length;
+              });
+              response.on('end', () => resolve(received.bytes)).on('error', reject);
+            },
+          )
+          .on('error', reject);
+      });
+      await until(() => received.bytes > 0, 2_000);
+      assert.ok(received.bytes <= third, 'only the first chunk was released');
+      finish.resolve();
+      assert.equal(await done, compressed.length);
+    } finally {
+      finish.resolve();
+      await endpoint.close();
+    }
+  });
+
+  it('reports errors as clean copies that keep useful fields but none of the token', async () => {
+    const tokenUrl = `https://api.mapbox.com/?access_token=${REAL_TOKEN}`;
+    const loop = new Error(`loop ${REAL_TOKEN}`);
+    loop.cause = loop;
+    const thrown = [
+      Object.freeze(
+        Object.assign(new TypeError(`bad ${REAL_TOKEN}`), {
+          code: 'E_LEAKY',
+          status: 500,
+          config: { url: tokenUrl },
+          location: new URL(tokenUrl),
+          raw: Buffer.from(REAL_TOKEN),
+          [Symbol('secret')]: REAL_TOKEN,
+          cause: { detail: `token ${REAL_TOKEN}`, nested: { url: tokenUrl } },
+        }),
+      ),
+      new DOMException(`aborted ${REAL_TOKEN}`, 'AbortError'),
+      new AggregateError([{ url: tokenUrl }, new Error(REAL_TOKEN)], `several ${REAL_TOKEN}`),
+      { message: `plain ${REAL_TOKEN}`, url: new URL(tokenUrl) },
+      Object.defineProperty(new Error('getter'), 'detail', { get: () => REAL_TOKEN, enumerable: true }),
+      [...Array(12)].reduce<Error>((cause) => new Error(`level ${REAL_TOKEN}`, { cause }), new Error(REAL_TOKEN)),
+      new Error('from a URL', { cause: new URL(tokenUrl) }),
+      loop,
+      new Error('wrapped values', {
+        cause: { bytes: new Uint16Array(Buffer.from(REAL_TOKEN)), text: Object(REAL_TOKEN), [tokenUrl]: 503 },
+      }),
+      new (class LeakyError extends RangeError {
+        toJSON() {
+          return { url: tokenUrl };
+        }
+        [util.inspect.custom]() {
+          return tokenUrl;
+        }
+      })('custom class'),
+      new Proxy(new Error('trap'), {
+        getPrototypeOf: () => {
+          throw new Error(REAL_TOKEN);
+        },
+      }),
+      new Error('binary cause', { cause: new Uint16Array(Buffer.from(REAL_TOKEN)) }),
+      vm.runInNewContext(`new TypeError(${JSON.stringify(`realm ${REAL_TOKEN}`)})`),
+      new AggregateError(new Array(100_000).fill(new Error('one of many')), 'many'),
+      [...Array(4)].reduce<Error>(
+        (inner) => new AggregateError(new Array(100).fill(inner), 'nested'),
+        new Error('shared leaf'),
+      ),
+      null,
+    ];
+    const events: MapboxEvent[] = [];
+    const endpoint = createMapboxHandler({
+      accessToken: REAL_TOKEN,
+      upstream: mock().url,
+      authorize: (info) => {
+        throw thrown[Number(info.query.get('case'))];
+      },
+      allow: ['/styles/**'],
+      onEvent: (event) => events.push(event),
+    });
+    await sequence(
+      thrown.map((_value, index) => index),
+      (index) => endpoint.handleRequest(new Request(`https://app.example.com/mapbox/styles/v1/a/b?case=${index}`)),
+    );
+    await until(() => events.length === thrown.length);
+    const reported = events.map((event) => (event.type === 'error' ? event.error : undefined));
+    const shown = util.inspect(reported, { depth: Number.POSITIVE_INFINITY, showHidden: true, getters: true });
+    assert.ok(
+      REAL_TOKEN.split('.')
+        .filter((segment) => segment.length >= 8)
+        .every((segment) => !shown.includes(segment) && !shown.includes(Buffer.from(segment).toString('hex'))),
+      'no part of the token anywhere in the reported errors',
+    );
+    const [leaky, domException, aggregate] = reported as [Record<string, unknown>, DOMException, AggregateError];
+    assert.ok(
+      leaky instanceof TypeError && domException instanceof DOMException && aggregate instanceof AggregateError,
+    );
+    assert.deepEqual([domException.name, domException.code], ['AbortError', 20]);
+    assert.match(String((reported[7] as Error).message), /^loop pk\.x+\.x+$/);
+    const chainLength = (value: unknown, length = 0): number =>
+      value instanceof Error && length < 100 ? chainLength(value.cause, length + 1) : length;
+    assert.ok(chainLength(reported[7]) <= 10, 'a cause that loops is copied only a few levels deep');
+    assert.deepEqual((reported[8] as Error).cause, {});
+    const custom = reported[9] as Error;
+    assert.ok(custom instanceof RangeError && !('toJSON' in custom), 'class code never runs on the copy');
+    assert.deepEqual([custom.name, custom.message], ['RangeError', 'custom class']);
+    assert.ok(JSON.stringify(reported.slice(0, 10)).length > 0);
+    assert.match(
+      String((reported[10] as Error).message),
+      /could not be copied safely/,
+      'even a hostile thrown Proxy reports cleanly',
+    );
+    assert.equal((reported[11] as Error).cause, undefined);
+    assert.equal(reported[15], null, 'a thrown null is reported as null');
+    assert.equal((reported[13] as AggregateError).errors.length, 100, 'only the first items of a long list are copied');
+    assert.match(String((reported[12] as Error).message), /^realm pk\.x+\.x+$/, 'errors from another realm too');
+    assert.match(String((reported[6] as Error).cause), /^https:\/\/api\.mapbox\.com\/\?access_token=pk\.x+\.x+$/);
+    assert.deepEqual([leaky.code, leaky.status, leaky.config, leaky.raw], ['E_LEAKY', 500, undefined, undefined]);
+    assert.match(String(leaky.message), /^bad pk\.x+\.x+$/);
+    assert.match(domException.message, /^aborted pk\./);
+    assert.equal(aggregate.errors.length, 2);
   });
 });

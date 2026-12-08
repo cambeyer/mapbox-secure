@@ -67,8 +67,8 @@
         mapboxgl,
         tokenMode
           ? {
-              getToken: () =>
-                fetch('/api/mapbox-token').then((response) =>
+              getToken: ({ signal }) =>
+                fetch('/api/mapbox-token', { signal, cache: 'no-store' }).then((response) =>
                   response.ok ? response.json() : Promise.reject(new Error('Sign in to see the map.')),
                 ),
             }

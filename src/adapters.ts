@@ -1,10 +1,10 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import type { Http2ServerRequest, Http2ServerResponse } from 'node:http2';
-import { pipeline, Readable, type Writable } from 'node:stream';
+import { constants, type Http2ServerRequest, type Http2ServerResponse } from 'node:http2';
+import { finished, Readable, type Writable } from 'node:stream';
 import { type CoreHandler, type CoreResponse, jsonResponse } from './handler.ts';
 import { nodeHeadersToWeb } from './headers.ts';
 import { stripBasePath } from './paths.ts';
-import { trimTrailingSlashes } from './shared.ts';
+import { invalid, optionsOf, trimTrailingSlashes } from './shared.ts';
 
 export interface HandlerExtras {
   /** Exposed to hooks as `request.context`. Defaults to the Node request or web `Request`. */
@@ -19,6 +19,8 @@ type NodeRequest = IncomingMessage | Http2ServerRequest;
 type NodeResponse = ServerResponse | Http2ServerResponse;
 type ResponseTarget = Writable & {
   readonly headersSent: boolean;
+  readonly stream?: { close(code: number): void };
+  getHeader(name: string): unknown;
   writeHead(status: number, headers: Record<string, string>): unknown;
 };
 
@@ -40,27 +42,84 @@ const notMounted = (basePath: string) =>
 
 const mountPath = (request: ExpressRequest, url: string): string => {
   if (typeof request.baseUrl === 'string') return request.baseUrl;
-  const { originalUrl } = request;
-  return typeof originalUrl === 'string' && originalUrl !== url && originalUrl.endsWith(url)
+  const originalUrl = typeof request.originalUrl === 'string' ? originForm(request.originalUrl) : undefined;
+  return originalUrl !== undefined && originalUrl !== url && originalUrl.endsWith(url)
     ? originalUrl.slice(0, originalUrl.length - url.length)
     : '';
 };
 
+const originForm = (target: string) => {
+  const authority = /^https?:\/\/[^/?#]*/i.exec(target)?.[0];
+  return authority === undefined ? target : target.slice(authority.length) || '/';
+};
+
 const nodeTarget = (request: ExpressRequest, basePath: string): string | null => {
-  const url = request.url ?? '/';
-  const mountedAtBasePath = basePath !== '' && trimTrailingSlashes(mountPath(request, url)).endsWith(basePath);
-  return mountedAtBasePath ? url : stripBasePath(url, basePath);
+  const url = originForm(request.url ?? '/');
+  const mountTookWholePath = basePath !== '' && /^\/(?:\?|$)/.test(url) && typeof request.originalUrl === 'string';
+  const whole = mountTookWholePath ? stripBasePath(originForm(String(request.originalUrl)), basePath) : null;
+  if (whole !== null) return whole;
+  const mount = trimTrailingSlashes(mountPath(request, url));
+  if (mount.toLowerCase().endsWith(basePath.toLowerCase())) return url;
+  const partOfBasePath = mount !== '' && basePath.toLowerCase().startsWith(`${mount.toLowerCase()}/`);
+  return partOfBasePath ? stripBasePath(`${mount}${url}`, basePath) : stripBasePath(url, basePath);
+};
+
+const mergedVary = (existing: unknown, added: string | undefined) => {
+  const names = [String(existing ?? ''), added ?? '']
+    .flatMap((value) => value.split(','))
+    .map((name) => name.trim())
+    .filter(Boolean);
+  return [...new Map(names.map((name) => [name.toLowerCase(), name])).values()].join(', ');
+};
+
+const outward = (error: Error) =>
+  error.name === 'AbortError'
+    ? Object.assign(new Error(error.message), { name: 'AbortError', code: 'ERR_STREAM_PREMATURE_CLOSE' })
+    : new Error('Mapbox ended the response early');
+
+const cutOff = (response: ResponseTarget, error: Error) => {
+  const cancelled = error.name === 'AbortError';
+  if (response.stream) {
+    if (cancelled) response.stream.close(constants.NGHTTP2_CANCEL);
+    else response.destroy(outward(error));
+    return;
+  }
+  response.destroy(cancelled ? undefined : outward(error));
+};
+
+const deliver = (body: Readable, response: ResponseTarget) => {
+  finished(body, (error) => {
+    if (error) cutOff(response, error);
+  });
+  response.once('close', () => body.destroy());
+  body.pipe(response);
 };
 
 const send = (request: NodeRequest, response: ResponseTarget, result: CoreResponse, aborted: boolean) => {
   if (aborted || response.destroyed || response.headersSent) {
     if (result.body instanceof Readable) result.body.destroy();
-    if (!response.writableEnded) response.destroy();
+    if (aborted && !response.headersSent) response.destroy();
     return;
   }
-  response.writeHead(result.status, Object.fromEntries(result.headers));
-  if (result.body instanceof Readable) pipeline(result.body, response, () => undefined);
+  const headers = Object.fromEntries(result.headers);
+  const vary = mergedVary(response.getHeader('vary'), headers.vary);
+  response.writeHead(result.status, vary ? { ...headers, vary } : headers);
+  if (result.body instanceof Readable) deliver(result.body, response);
   else response.end(request.method === 'HEAD' ? undefined : result.body);
+};
+
+const extrasOf = (given: HandlerExtras | null | undefined, caller: string, onInvalid: () => void) => {
+  try {
+    const extras = optionsOf(given, ['context', 'ip', 'uncompressed'], caller);
+    if (extras.uncompressed !== undefined && typeof extras.uncompressed !== 'boolean') {
+      invalid(`${caller} \`uncompressed\` must be true or false`);
+    }
+    if (extras.ip !== undefined && typeof extras.ip !== 'string') invalid(`${caller} \`ip\` must be a string`);
+    return extras;
+  } catch (error) {
+    onInvalid();
+    throw error;
+  }
 };
 
 const handleNode = async (
@@ -68,16 +127,20 @@ const handleNode = async (
   basePath: string,
   request: ExpressRequest,
   response: ResponseTarget,
-  extras: HandlerExtras = {},
+  given: HandlerExtras | null | undefined,
   next?: (error?: unknown) => void,
 ): Promise<void> => {
+  const extras = extrasOf(given, 'handleNode()', () =>
+    send(request, response, jsonResponse(500, 'Internal error'), false),
+  );
   try {
     const target = nodeTarget(request, basePath);
     if (target === null && next) return next();
     if (response.headersSent) return;
     const abort = new AbortController();
+    const answered = { byUs: false };
     response.once('close', () => {
-      if (!response.writableEnded) abort.abort();
+      if (!answered.byUs || !response.writableEnded) abort.abort();
     });
     if (response.destroyed || request.socket?.destroyed) abort.abort();
     const result =
@@ -88,10 +151,13 @@ const handleNode = async (
             target,
             headers: nodeHeadersToWeb(request.headers),
             ip: extras.ip ?? (typeof request.ip === 'string' ? request.ip : request.socket?.remoteAddress),
-            context: 'context' in extras ? extras.context : request,
+            context: extras.context === undefined ? request : extras.context,
             signal: abort.signal,
             uncompressed: extras.uncompressed === true,
+            queuedForBrowser: () => response.writableLength,
+            answeredElsewhere: () => response.headersSent,
           });
+    answered.byUs = !abort.signal.aborted && !response.headersSent;
     send(request, response, result, abort.signal.aborted);
   } catch {
     send(request, response, jsonResponse(500, 'Internal error'), false);
@@ -103,7 +169,9 @@ const toWebStream = (body: Readable, abort: AbortController): ReadableStream<Uin
   return new ReadableStream<Uint8Array>(
     {
       pull: async (controller) => {
-        const { value, done } = await chunks.next();
+        const { value, done } = await chunks
+          .next()
+          .catch((error: Error) => Promise.reject(abort.signal.aborted ? abort.signal.reason : outward(error)));
         if (done) controller.close();
         else controller.enqueue(value as Buffer);
       },
@@ -120,8 +188,9 @@ const handleRequest = async (
   core: CoreHandler,
   basePath: string,
   request: Request,
-  extras: HandlerExtras = {},
+  given: HandlerExtras | null | undefined,
 ): Promise<Response> => {
+  const extras = extrasOf(given, 'handleRequest()', () => undefined);
   const url = new URL(request.url);
   const target = stripBasePath(`${url.pathname}${url.search}`, basePath);
   const abort = new AbortController();
@@ -136,7 +205,7 @@ const handleRequest = async (
           target,
           headers: request.headers,
           ip: extras.ip,
-          context: 'context' in extras ? extras.context : request,
+          context: extras.context === undefined ? request : extras.context,
           signal: abort.signal,
           uncompressed: extras.uncompressed === true,
         });
