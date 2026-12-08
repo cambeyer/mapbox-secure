@@ -1642,7 +1642,7 @@ describe('protocol edge cases', () => {
     const endpoint = createMapboxHandler({
       accessToken: REAL_TOKEN,
       upstream: mock().url,
-      timeoutMs: 200,
+      timeoutMs: 500,
       authorize: () => true,
       allow: ['/v4/**'],
       requireSku: false,
