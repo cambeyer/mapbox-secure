@@ -4,6 +4,7 @@ import { describe, it } from 'node:test';
 import { rules } from '../src/index.ts';
 import { compileRules } from '../src/rules.ts';
 import type { AuthorizedRequestInfo, RuleObject } from '../src/types.ts';
+import { timed } from './helpers.ts';
 
 const recorded: Record<string, string[]> = JSON.parse(
   readFileSync(new URL('./fixtures/gl-js-requests.json', import.meta.url), 'utf8'),
@@ -82,8 +83,9 @@ describe('rule helpers', () => {
         '/styles/v1/mapbox/streets-v12/static/0,0,2/300x200',
         '/styles/v1/acme/clx1abc/draft/sprite.json',
         '/styles/v1/mapbox/streets-v12/draft/iconset.pbf',
+        '/styles/v1/mapbox/streets-v12/Draft/sprite.json',
       ]).then((results) => results.map(([, isAllowed]) => isAllowed)),
-      [true, true, true, true, false, false, false, false],
+      [true, true, true, true, false, false, false, false, false],
     );
   });
 
@@ -130,7 +132,7 @@ describe('rule helpers', () => {
     );
   });
 
-  it('matches globs with several ** quickly, even on long paths', () => {
+  it('matches globs with several ** quickly, even on long paths', async () => {
     const [rule] = compileRules(['/a/**/b/**/c/**/d/**.json']);
     const allows = (path: string) => rule?.test(info(path));
     assert.deepEqual(
@@ -143,13 +145,11 @@ describe('rule helpers', () => {
       ].map(allows),
       [true, true, false, false, false],
     );
-    const started = performance.now();
-    assert.equal(allows(`/a/${'b/c/d/'.repeat(340)}x`), false);
-    const elapsed = performance.now() - started;
+    const elapsed = await timed(() => assert.equal(allows(`/a/${'b/c/d/'.repeat(340)}x`), false));
     assert.ok(elapsed < 500, `a 2 KB path took ${Math.round(elapsed)} ms`);
   });
 
-  it('matches globs and helper patterns with several * in one segment quickly, even on long paths', () => {
+  it('matches globs and helper patterns with several * in one segment quickly, even on long paths', async () => {
     const [segments] = compileRules(['/v4/*.*.*']);
     const styles = rules.styles('*/*-*-*');
     assert.deepEqual(
@@ -160,10 +160,10 @@ describe('rule helpers', () => {
       ['/styles/v1/x/a-b-c', '/styles/v1/x/a-b'].map((path) => styles.when(info(path))),
       [true, false],
     );
-    const started = performance.now();
-    assert.equal(segments?.test(info(`/v4/${'.'.repeat(4_000)}/x`)), false);
-    assert.equal(styles.when(info(`/styles/v1/a/${'-'.repeat(2_000)}!`)), false);
-    const elapsed = performance.now() - started;
+    const elapsed = await timed(() => {
+      assert.equal(segments?.test(info(`/v4/${'.'.repeat(4_000)}/x`)), false);
+      assert.equal(styles.when(info(`/styles/v1/a/${'-'.repeat(2_000)}!`)), false);
+    });
     assert.ok(elapsed < 500, `long paths took ${Math.round(elapsed)} ms`);
   });
 

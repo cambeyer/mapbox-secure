@@ -1,9 +1,9 @@
 import http2 from 'node:http2';
 import net from 'node:net';
 import { buffer } from 'node:stream/consumers';
-import { createMapboxHandler, type MapboxEvent, rules } from '../../src/index.ts';
-import type { createHttp2Transport, UpstreamResponse } from '../../src/upstream.ts';
-import { closeServer, ignore, listenOn, REAL_TOKEN, startServer, tile } from '../helpers.ts';
+import type { TestContext } from 'node:test';
+import { createHttp2Transport, type UpstreamResponse } from '../../src/upstream.ts';
+import { closeServer, ignore, listenOn, serveEndpoint, tile } from '../helpers.ts';
 
 export type Transport = ReturnType<typeof createHttp2Transport>;
 export type Route = 'pipe' | 'hold' | 'reset';
@@ -12,10 +12,11 @@ export const stallEventLoop = (milliseconds: number) =>
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, milliseconds);
 
 export const rawHttp2 = async (
+  context: TestContext,
   onStream: (stream: http2.ServerHttp2Stream, index: number) => void,
   settings: http2.Settings = {},
 ) => {
-  const counters = { streams: 0, sessions: 0, finished: 0 };
+  const counters = { streams: 0, sessions: 0, finished: 0, pings: 0 };
   const listeners: { ping?: () => void } = {};
   const sessions = new Set<http2.ServerHttp2Session>();
   const sockets = new Map<number | undefined, net.Socket>();
@@ -26,7 +27,10 @@ export const rawHttp2 = async (
     sessions.add(session);
     session
       .on('error', ignore)
-      .on('ping', () => listeners.ping?.())
+      .on('ping', () => {
+        counters.pings += 1;
+        listeners.ping?.();
+      })
       .on('close', () => sessions.delete(session));
   });
   server.on('stream', (stream) => {
@@ -37,6 +41,13 @@ export const rawHttp2 = async (
     onStream(stream as http2.ServerHttp2Stream, counters.streams);
   });
   const port = await listenOn(server);
+  const close = () => {
+    sessions.forEach((session) => {
+      session.destroy();
+    });
+    return closeServer(server);
+  };
+  context.after(close);
   return {
     url: `http://127.0.0.1:${port}`,
     port,
@@ -44,16 +55,12 @@ export const rawHttp2 = async (
     sessions: () => counters.sessions,
     openSessions: () => sessions.size,
     finished: () => counters.finished,
+    pings: () => counters.pings,
     onPing: (listener: () => void) => {
       listeners.ping = listener;
     },
     drop: (session: http2.Http2Session | undefined) => sockets.get(session?.socket.remotePort)?.end(),
-    close: () => {
-      sessions.forEach((session) => {
-        session.destroy();
-      });
-      return closeServer(server);
-    },
+    close,
   };
 };
 
@@ -62,6 +69,14 @@ export const respondOk = (stream: http2.ServerHttp2Stream) => {
   stream.end('ok');
 };
 
+export const respondBytes = (stream: http2.ServerHttp2Stream, bodyBytes: number, fill: number) => {
+  stream.respond({ ':status': 200, 'content-type': 'application/octet-stream', 'content-length': String(bodyBytes) });
+  stream.end(Buffer.alloc(bodyBytes, fill));
+};
+
+export const probingTransport = (healthCheckMs: number) =>
+  createHttp2Transport({ healthCheckMs, connectTimeoutMs: 5_000 });
+
 export const respondLater = (stream: http2.ServerHttp2Stream, delayMs: number, body: string | Buffer = 'ok') =>
   setTimeout(() => {
     if (stream.destroyed) return;
@@ -69,15 +84,18 @@ export const respondLater = (stream: http2.ServerHttp2Stream, delayMs: number, b
     stream.end(body);
   }, delayMs);
 
-export const startRelay = async ({
-  targetPort = 0,
-  route = () => 'pipe',
-  bytesPerSecond,
-}: {
-  targetPort?: number;
-  route?: (index: number, http2: boolean) => Route;
-  bytesPerSecond?: number;
-}) => {
+export const startRelay = async (
+  context: TestContext,
+  {
+    targetPort = 0,
+    route = () => 'pipe',
+    bytesPerSecond,
+  }: {
+    targetPort?: number;
+    route?: (index: number, http2: boolean) => Route;
+    bytesPerSecond?: number;
+  },
+) => {
   const state = { connections: 0, http2Attempts: 0, closed: 0 };
   const silenced = new Set<number>();
   const sockets = new Set<net.Socket>();
@@ -130,6 +148,12 @@ export const startRelay = async ({
       });
   });
   const port = await listenOn(server);
+  context.after(() => {
+    sockets.forEach((socket) => {
+      socket.destroy();
+    });
+    return closeServer(server);
+  });
   return {
     port,
     origin: `http://127.0.0.1:${port}`,
@@ -138,12 +162,6 @@ export const startRelay = async ({
     closed: () => state.closed,
     silence: (index: number) => {
       silenced.add(index);
-    },
-    close: () => {
-      sockets.forEach((socket) => {
-        socket.destroy();
-      });
-      return closeServer(server);
     },
   };
 };
@@ -167,17 +185,5 @@ export const lengthOf = (pending: Promise<UpstreamResponse>) =>
     () => 0,
   );
 
-export const handlerFor = async (upstream: string, { timeoutMs = 2_000 }: { timeoutMs?: number } = {}) => {
-  const events: MapboxEvent[] = [];
-  const endpoint = createMapboxHandler({
-    accessToken: REAL_TOKEN,
-    upstream,
-    http2: true,
-    timeoutMs,
-    authorize: () => ({ id: 'alice' }),
-    allow: [rules.mapRendering()],
-    onEvent: (event) => events.push(event),
-  });
-  const server = await startServer(endpoint.middleware);
-  return { endpoint, events, server, url: (path: string) => `${server.url}${path}` };
-};
+export const handlerFor = (context: TestContext, upstream: string, { timeoutMs = 2_000 } = {}) =>
+  serveEndpoint(context, { upstream, http2: true, timeoutMs, authorize: () => ({ id: 'alice' }) });

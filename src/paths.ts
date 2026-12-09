@@ -51,14 +51,13 @@ export const normalizeBasePath = (basePath: string): string => {
       ? trimTrailingSlashes(basePath.trim().replace(/^(?!\/)/, '/'))
       : '/.';
   const patternLike = typeof basePath !== 'string' || basePath.trim() === '' || /\/\/|[*:]/.test(basePath);
-  return patternLike && basePath !== ''
+  const dotted = normalized
+    .split('/')
+    .slice(1)
+    .some((segment) => ['', '.', '..'].includes(segment));
+  return (patternLike && basePath !== '') || dotted
     ? invalid('`basePath` must be a path such as "/mapbox"')
-    : normalized
-          .split('/')
-          .slice(1)
-          .some((segment) => ['', '.', '..'].includes(segment))
-      ? invalid('`basePath` must be a path such as "/mapbox"')
-      : normalized;
+    : normalized;
 };
 
 export const stripBasePath = (url: string, basePath: string): string | null =>

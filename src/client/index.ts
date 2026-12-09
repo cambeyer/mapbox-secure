@@ -1,13 +1,18 @@
 import {
+  callSafely,
   clientParameters,
   DEFAULT_BASE_PATH,
+  failure,
+  invalid,
   isRasterArrayPath,
+  isWebUrl,
   maximumTimerMs,
   optionsOf,
   PLACEHOLDER_TOKEN,
   SKU_HEADER,
   TOKEN_HEADER,
   trimTrailingSlashes,
+  validTimerMs,
   withoutParameters,
 } from '../shared.ts';
 
@@ -53,6 +58,8 @@ export interface SecureMapboxOptions {
   staticAssetsOrigin?: string | false | undefined;
 }
 
+type TokenSource = NonNullable<SecureMapboxOptions['getToken']>;
+
 export interface RequestParameters {
   url: string;
   headers?: Record<string, string>;
@@ -73,27 +80,61 @@ export interface SecureMapbox {
   stop: () => void;
 }
 
-const minimumDelayMs = 1_000;
-const expiryMarginMs = 30_000;
-const initialBackoffMs = 2_000;
-const maximumBackoffMs = 10_000;
-const requestRefreshMarginMs = 5_000;
-const refreshLeadMs = 2_000;
-const reportedSessions = new Map<string, Map<string, number>>();
-
 interface Expiry {
   wall: number;
   monotonic: number;
   skipped: number;
 }
 
-const seenTokens = new Map<string, Map<string, Expiry>>();
+interface Accepted {
+  token: string;
+  remaining: number;
+  expiry?: Expiry | undefined;
+}
 
-const seenFor = (baseUrl: string) => {
-  const known = seenTokens.get(baseUrl) ?? new Map<string, Expiry>();
-  seenTokens.set(baseUrl, known);
-  return known;
-};
+interface Delivery {
+  response: ClientTokenResponse;
+  started: Expiry;
+  ignoredSignal: boolean;
+}
+
+const minimumDelayMs = 1_000;
+const expiryMarginMs = 30_000;
+const initialBackoffMs = 2_000;
+const maximumBackoffMs = 10_000;
+const requestRefreshMarginMs = 5_000;
+const refreshLeadMs = 2_000;
+const millisecondsThreshold = 1e12;
+const zoned = /(?:Z|[+-]\d\d:?\d\d|GMT|UTC?|[ECMP][SD]T)\s*(?:\([^)]*\))?$/i;
+const defaultTokenTimeoutMs = 15_000;
+const sessionReportIntervalMs = 2_000;
+const untrustedExpiryLifetimeMs = 30_000;
+const minimumLifetimeMs = 2 * requestRefreshMarginMs;
+const maximumPendingCalls = 2;
+const staleCallTimeouts = 4;
+const maximumOpenCalls = 4;
+const unknownLifetimeMs = 600_000;
+const unsignalledWaitMs = 300_000;
+const issuedAtPrecisionMs = 1_000;
+const outageMarginMs = 2_000;
+const clockStepMs = 1_000;
+const maximumRememberedTokens = 256;
+const fingerprintLength = 8;
+const seenTokenMinimumMs = requestRefreshMarginMs + refreshLeadMs + minimumDelayMs;
+const latestPlausibleExpiryMs = 1e14;
+const minimumVersion = { major: 3, minor: 26 };
+const modelHeadersMinor = 32;
+
+const assetAccessors = {
+  dracoUrl: ['getDracoUrl', 'setDracoUrl'],
+  meshoptUrl: ['getMeshoptUrl', 'setMeshoptUrl'],
+  buildingGenUrl: ['getBuildingGenUrl', 'setBuildingGenUrl'],
+} as const;
+
+type AssetKey = keyof typeof assetAccessors;
+
+const reportedSessions = new Map<string, Map<string, number>>();
+const seenTokens = new Map<string, Map<string, Expiry>>();
 
 const deviceClock = { offset: Date.now() - performance.now(), skipped: 0, jumps: 0 };
 
@@ -122,50 +163,11 @@ const timeLeft = (expiry: Expiry) => {
   );
 };
 
-interface Accepted {
-  token: string;
-  remaining: number;
-  expiry?: Expiry | undefined;
-}
-
-interface Delivery {
-  response: ClientTokenResponse;
-  started: Expiry;
-  ignoredSignal: boolean;
-}
-const millisecondsThreshold = 1e12;
-const zoned = /(?:Z|[+-]\d\d:?\d\d|GMT|UTC?|[ECMP][SD]T)\s*(?:\([^)]*\))?$/i;
-
-const sessionsFor = (baseUrl: string) => {
-  const known = reportedSessions.get(baseUrl) ?? new Map<string, number>();
-  reportedSessions.set(baseUrl, known);
-  return known;
+const mapFor = <Value>(maps: Map<string, Map<string, Value>>, baseUrl: string): Map<string, Value> => {
+  const existing = maps.get(baseUrl) ?? new Map<string, Value>();
+  maps.set(baseUrl, existing);
+  return existing;
 };
-const defaultTokenTimeoutMs = 15_000;
-const sessionReportIntervalMs = 2_000;
-const untrustedExpiryLifetimeMs = 30_000;
-const minimumLifetimeMs = 2 * requestRefreshMarginMs;
-const maximumPendingCalls = 2;
-const staleCallTimeouts = 4;
-const maximumOpenCalls = 4;
-const unknownLifetimeMs = 600_000;
-const unsignalledWaitMs = 300_000;
-const issuedAtPrecisionMs = 1_000;
-const outageMarginMs = 2_000;
-const clockStepMs = 1_000;
-const maximumRememberedTokens = 256;
-const fingerprintLength = 8;
-const seenTokenMinimumMs = requestRefreshMarginMs + refreshLeadMs + minimumDelayMs;
-const latestPlausibleExpiryMs = 1e14;
-const minimumVersion = { major: 3, minor: 26 };
-const modelHeadersMinor = 32;
-const assetAccessors = {
-  dracoUrl: ['getDracoUrl', 'setDracoUrl'],
-  meshoptUrl: ['getMeshoptUrl', 'setMeshoptUrl'],
-  buildingGenUrl: ['getBuildingGenUrl', 'setBuildingGenUrl'],
-} as const;
-
-type AssetKey = keyof typeof assetAccessors;
 
 const parseUrl = (value: string, base?: string): URL | undefined => {
   try {
@@ -190,19 +192,19 @@ const toMilliseconds = (value: unknown) =>
 const parseTokenResponse = (response: ClientTokenResponse) => {
   const given = typeof response === 'string' ? response : response?.token;
   const token = typeof given === 'string' ? given.trim() : given;
-  if (typeof token !== 'string' || token === '') throw new Error('mapbox-secure: getToken() returned no token');
+  if (typeof token !== 'string' || token === '') throw failure('getToken() returned no token');
   if (/^[st]k\./i.test(token)) {
-    throw new Error(
-      'mapbox-secure: getToken() returned a Mapbox secret or temporary token; return a per-user token from tokens.issue()',
+    throw failure(
+      'getToken() returned a Mapbox secret or temporary token; return a per-user token from tokens.issue()',
     );
   }
   if (!/^[\x21-\x7e]+$/.test(token)) {
-    throw new Error('mapbox-secure: getToken() returned a token with characters that cannot go in a request header');
+    throw failure('getToken() returned a token with characters that cannot go in a request header');
   }
   const stated: unknown = typeof response === 'string' ? undefined : response.expiresAt;
   if (typeof stated === 'string' && /\d:\d\d/.test(stated) && !zoned.test(stated.trim())) {
-    throw new Error(
-      'mapbox-secure: getToken() returned an expiresAt time without a time zone; add Z or an offset, or use epoch milliseconds',
+    throw failure(
+      'getToken() returned an expiresAt time without a time zone; add Z or an offset, or use epoch milliseconds',
     );
   }
   const declared =
@@ -214,19 +216,19 @@ const parseTokenResponse = (response: ClientTokenResponse) => {
           ? Date.parse(stated)
           : stated;
   if (declared !== undefined && !(typeof declared === 'number' && Number.isFinite(declared))) {
-    throw new Error('mapbox-secure: getToken() returned an expiresAt that is not a date; use epoch milliseconds');
+    throw failure('getToken() returned an expiresAt that is not a date; use epoch milliseconds');
   }
   if (declared !== undefined && declared < millisecondsThreshold) {
-    throw new Error('mapbox-secure: getToken() returned expiresAt in seconds; use epoch milliseconds');
+    throw failure('getToken() returned expiresAt in seconds; use epoch milliseconds');
   }
   if (token === PLACEHOLDER_TOKEN) {
-    throw new Error('mapbox-secure: getToken() returned the placeholder token; return a per-user token');
+    throw failure('getToken() returned the placeholder token; return a per-user token');
   }
   const claims = decodeClaims(token);
   const expiresAt = declared ?? toMilliseconds(claims.exp);
   if (expiresAt !== undefined && expiresAt >= latestPlausibleExpiryMs) {
-    throw new Error(
-      'mapbox-secure: getToken() returned an expiry far beyond any date; use epoch milliseconds for expiresAt and seconds for exp',
+    throw failure(
+      'getToken() returned an expiry far beyond any date; use epoch milliseconds for expiresAt and seconds for exp',
     );
   }
   return { token, issuedAt: toMilliseconds(claims.iat), expiresAt };
@@ -238,20 +240,18 @@ const refreshDelay = (remaining: number) =>
     remaining - requestRefreshMarginMs - refreshLeadMs,
   );
 
-const unconfigurable = () =>
-  new TypeError(
-    "mapbox-secure: could not configure Mapbox GL JS; pass the 'mapbox-gl' default export or the 'mapbox-gl/esm' module",
-  );
+const unconfigurable: () => never = () =>
+  invalid("could not configure Mapbox GL JS; pass the 'mapbox-gl' default export or the 'mapbox-gl/esm' module");
 
 const configure = (namespace: MapboxGlNamespace) => {
   const unwrapped = (namespace as { default?: unknown } | null | undefined)?.default;
   const gl = (typeof unwrapped === 'object' && unwrapped !== null ? unwrapped : (namespace ?? {})) as Partial<
     MapboxGlProperties & MapboxGlFunctions
   >;
-  if (typeof gl.version !== 'string') throw unconfigurable();
+  if (typeof gl.version !== 'string') unconfigurable();
   const [major = 0, minor = 0] = /^\d+\.\d+/.test(gl.version) ? gl.version.split('.').map(Number) : [];
   if (major < minimumVersion.major || (major === minimumVersion.major && minor < minimumVersion.minor)) {
-    throw new TypeError(`mapbox-secure: Mapbox GL JS ${gl.version} is not supported; use 3.26 or later`);
+    invalid(`Mapbox GL JS ${gl.version} is not supported; use 3.26 or later`);
   }
   const setters = typeof gl.setBaseApiUrl === 'function' && typeof gl.setAccessToken === 'function';
   const assign = (baseUrl: string) => {
@@ -271,7 +271,7 @@ const configure = (namespace: MapboxGlNamespace) => {
   return {
     modelHeaders: major > minimumVersion.major || minor >= modelHeadersMinor,
     point: (baseUrl: string) => {
-      if (!assign(baseUrl)) throw unconfigurable();
+      if (!assign(baseUrl)) unconfigurable();
     },
     asset: (key: AssetKey) => {
       try {
@@ -287,6 +287,8 @@ const configure = (namespace: MapboxGlNamespace) => {
   };
 };
 
+const baseUrlMessage = '`baseUrl` must be a path such as /mapbox or an http(s) URL';
+
 export const secureMapbox = (mapboxgl: MapboxGlNamespace, given: SecureMapboxOptions = {}): SecureMapbox => {
   const options = optionsOf(
     given,
@@ -295,45 +297,35 @@ export const secureMapbox = (mapboxgl: MapboxGlNamespace, given: SecureMapboxOpt
   );
   const requested = options.baseUrl ?? DEFAULT_BASE_PATH;
   if (typeof requested !== 'string' || /[?#]|[^\x21-\x7e]/.test(requested)) {
-    throw new TypeError('mapbox-secure: baseUrl must be a path such as /mapbox or an http(s) URL, without ? or #');
+    invalid(`${baseUrlMessage}, without ? or #`);
   }
   const absolute = /^[a-z][a-z\d+.-]*:/i.test(requested);
   if (!absolute && (/^\/[/\\]/.test(requested) || requested.includes('\\'))) {
-    throw new TypeError('mapbox-secure: baseUrl must be a path such as /mapbox or an http(s) URL');
+    invalid(baseUrlMessage);
   }
   const rooted = absolute || requested.startsWith('/') ? requested : `/${requested}`;
   const resolved = parseUrl(rooted, globalThis.location?.href);
   if (!resolved) {
-    throw new TypeError(
-      globalThis.location
-        ? 'mapbox-secure: baseUrl must be a path such as /mapbox or an http(s) URL'
-        : 'mapbox-secure: secureMapbox() must run in the browser (or be given an absolute baseUrl)',
+    return invalid(
+      globalThis.location ? baseUrlMessage : 'secureMapbox() must run in the browser (or be given an absolute baseUrl)',
     );
   }
-  if (!['http:', 'https:'].includes(resolved.protocol)) {
-    throw new TypeError('mapbox-secure: baseUrl must be an http(s) URL');
-  }
+  if (!isWebUrl(resolved)) invalid('`baseUrl` must be an http(s) URL');
   const basePath = trimTrailingSlashes(resolved.pathname);
   const baseUrl = `${resolved.origin}${basePath}`;
-  const tokenTimeoutMs = options.tokenTimeoutMs ?? defaultTokenTimeoutMs;
-  if (!(typeof tokenTimeoutMs === 'number' && tokenTimeoutMs >= 1 && tokenTimeoutMs <= maximumTimerMs)) {
-    throw new TypeError(`mapbox-secure: tokenTimeoutMs must be between 1 and ${maximumTimerMs}`);
-  }
+  const tokenTimeoutMs = validTimerMs(options.tokenTimeoutMs ?? defaultTokenTimeoutMs, 'tokenTimeoutMs');
   const assetsOrigin =
     options.staticAssetsOrigin === false ? undefined : parseUrl(options.staticAssetsOrigin ?? 'https://api.mapbox.com');
-  const plainOrigin =
-    ['http:', 'https:'].includes(assetsOrigin?.protocol ?? '') && assetsOrigin?.href === `${assetsOrigin?.origin}/`;
+  const plainOrigin = isWebUrl(assetsOrigin) && assetsOrigin.href === `${assetsOrigin.origin}/`;
   if (options.staticAssetsOrigin !== false && !plainOrigin) {
-    throw new TypeError(
-      'mapbox-secure: staticAssetsOrigin must be an http(s) origin such as https://cdn.example.com, or false',
-    );
+    invalid('`staticAssetsOrigin` must be an http(s) origin such as https://cdn.example.com, or false');
   }
   const { getToken } = options;
   if (getToken !== undefined && typeof getToken !== 'function') {
-    throw new TypeError('mapbox-secure: getToken must be a function that returns a token');
+    invalid('`getToken` must be a function that returns a token');
   }
   if (options.onTokenError !== undefined && typeof options.onTokenError !== 'function') {
-    throw new TypeError('mapbox-secure: onTokenError must be a function');
+    invalid('`onTokenError` must be a function');
   }
   const gl = configure(mapboxgl);
   gl.point(baseUrl);
@@ -346,7 +338,7 @@ export const secureMapbox = (mapboxgl: MapboxGlNamespace, given: SecureMapboxOpt
     });
   }
   const reportError = (error: unknown) => {
-    void new Promise((resolve) => resolve(options.onTokenError?.(error))).catch(() => undefined);
+    callSafely(options.onTokenError, error);
   };
   const browserDocument = globalThis.document;
   const state: {
@@ -375,10 +367,10 @@ export const secureMapbox = (mapboxgl: MapboxGlNamespace, given: SecureMapboxOpt
     retryAt: 0,
     stopped: false,
     waiting: [],
-    sessions: sessionsFor(baseUrl),
+    sessions: mapFor(reportedSessions, baseUrl),
     explicitSince: Number.NEGATIVE_INFINITY,
   };
-  const remembered = seenFor(baseUrl);
+  const remembered = mapFor(seenTokens, baseUrl);
 
   const creditedWaitMs = Math.min(tokenTimeoutMs, defaultTokenTimeoutMs);
 
@@ -397,20 +389,20 @@ export const secureMapbox = (mapboxgl: MapboxGlNamespace, given: SecureMapboxOpt
   const schedule = (delay: number) => {
     clearTimeout(state.timer);
     const wait = Math.min(maximumTimerMs, Math.max(minimumDelayMs, delay));
-    state.timerAt = state.stopped || !getToken ? Number.POSITIVE_INFINITY : performance.now() + wait;
-    state.timer =
-      state.stopped || !getToken
-        ? undefined
-        : setTimeout(() => {
-            state.timer = undefined;
-            state.timerAt = Number.POSITIVE_INFINITY;
-            if (state.inflight === undefined) refreshToken().catch(reportError);
-          }, wait);
+    const idle = state.stopped || !getToken;
+    state.timerAt = idle ? Number.POSITIVE_INFINITY : performance.now() + wait;
+    state.timer = idle
+      ? undefined
+      : setTimeout(() => {
+          state.timer = undefined;
+          state.timerAt = Number.POSITIVE_INFINITY;
+          if (state.inflight === undefined) refreshToken().catch(reportError);
+        }, wait);
   };
 
   const pendingCalls = new Map<Promise<Delivery>, number>();
   const staleCallMs = staleCallTimeouts * tokenTimeoutMs;
-  const requestToken = (fetchToken: NonNullable<typeof getToken>): Promise<Accepted> => {
+  const requestToken = (fetchToken: TokenSource): Promise<Accepted> => {
     const { unclaimed, explicitSince: notBefore } = state;
     state.unclaimed = undefined;
     if (unclaimed !== undefined && unclaimed.started.monotonic >= notBefore) {
@@ -422,9 +414,9 @@ export const secureMapbox = (mapboxgl: MapboxGlNamespace, given: SecureMapboxOpt
     const live = [...pendingCalls.values()].filter((started) => now - started < staleCallMs);
     const room = live.length < maximumPendingCalls && pendingCalls.size < maximumOpenCalls;
     const timedOut = room
-      ? `mapbox-secure: getToken() did not finish within ${tokenTimeoutMs} ms`
-      : 'mapbox-secure: earlier getToken() calls are still running, so it was not called again; pass `signal` on to fetch';
-    const deadline = setTimeout(() => controller.abort(new Error(timedOut)), tokenTimeoutMs);
+      ? `getToken() did not finish within ${tokenTimeoutMs} ms`
+      : 'earlier getToken() calls are still running, so it was not called again; pass `signal` on to fetch';
+    const deadline = setTimeout(() => controller.abort(failure(timedOut)), tokenTimeoutMs);
     const abandoned = new Promise<never>((_resolve, reject) => {
       controller.signal.addEventListener('abort', () => reject(controller.signal.reason), { once: true });
     });
@@ -435,19 +427,19 @@ export const secureMapbox = (mapboxgl: MapboxGlNamespace, given: SecureMapboxOpt
     const outcome = Promise.race([
       accepted.size === 0
         ? new Promise<never>(() => undefined)
-        : Promise.any(accepted.values()).catch((failure: AggregateError) => {
-            throw failure.errors.at(-1) ?? failure;
+        : Promise.any(accepted.values()).catch((aggregate: AggregateError) => {
+            throw aggregate.errors.at(-1) ?? aggregate;
           }),
       ...(newestAccepted === undefined ? [] : [newestAccepted.then(() => new Promise<never>(() => undefined))]),
     ]);
     return Promise.race([outcome, abandoned]).finally(() => {
       clearTimeout(deadline);
-      controller.abort(new Error('mapbox-secure: this getToken() call is no longer needed'));
+      controller.abort(failure('this getToken() call is no longer needed'));
       if (state.fetching === controller) state.fetching = undefined;
     });
   };
 
-  const askAfterAnySleep = (fetchToken: NonNullable<typeof getToken>, signal: AbortSignal): Promise<Delivery> => {
+  const askAfterAnySleep = (fetchToken: TokenSource, signal: AbortSignal): Promise<Delivery> => {
     followDeviceClock();
     const started = expiryAfter(0);
     return Promise.resolve({ signal })
@@ -463,7 +455,7 @@ export const secureMapbox = (mapboxgl: MapboxGlNamespace, given: SecureMapboxOpt
       });
   };
 
-  const startCall = (fetchToken: NonNullable<typeof getToken>, signal: AbortSignal) => {
+  const startCall = (fetchToken: TokenSource, signal: AbortSignal) => {
     const call = askAfterAnySleep(fetchToken, signal);
     pendingCalls.set(call, performance.now());
     call.then(
@@ -485,11 +477,11 @@ export const secureMapbox = (mapboxgl: MapboxGlNamespace, given: SecureMapboxOpt
     const tookMs = performance.now() - started.monotonic;
     const after = `after ${Math.round(tookMs / 1000)} s`;
     if (ignoredSignal) {
-      return 'mapbox-secure: getToken() answered so late that its token has too little time left; pass `signal` on to fetch';
+      return 'getToken() answered so late that its token has too little time left; pass `signal` on to fetch';
     }
     return tookMs > tokenTimeoutMs
-      ? `mapbox-secure: getToken() answered so late (${after}, as when the device sleeps or the tab is throttled during a call) that its token has too little time left`
-      : `mapbox-secure: getToken() answered so late (${after}) that its token has too little time left; issue longer-lived tokens or answer sooner`;
+      ? `getToken() answered so late (${after}, as when the device sleeps or the tab is throttled during a call) that its token has too little time left`
+      : `getToken() answered so late (${after}) that its token has too little time left; issue longer-lived tokens or answer sooner`;
   };
 
   const firstSeenExpiry = (started: Expiry, lifetime: number): Expiry => {
@@ -513,9 +505,7 @@ export const secureMapbox = (mapboxgl: MapboxGlNamespace, given: SecureMapboxOpt
       const lifetime = expiresAt - issuedAt;
       const seen = remembered.get(key);
       if (seen === undefined && lifetime < minimumLifetimeMs) {
-        throw new Error(
-          'mapbox-secure: getToken() returned a token that lives less than 10 seconds; issue longer-lived tokens',
-        );
+        throw failure('getToken() returned a token that lives less than 10 seconds; issue longer-lived tokens');
       }
       const estimate = firstSeenExpiry(started, lifetime);
       const expiry = seen ?? estimate;
@@ -529,15 +519,15 @@ export const secureMapbox = (mapboxgl: MapboxGlNamespace, given: SecureMapboxOpt
       if (remembered.size > maximumRememberedTokens && oldest !== undefined) remembered.delete(oldest);
       const remaining = timeLeft(expiry);
       if (remaining >= seenTokenMinimumMs) return { token, remaining, expiry };
-      throw new Error(
+      throw failure(
         recordedFor.get(expiry) === delivery
           ? answeredLate(delivery)
-          : 'mapbox-secure: getToken() returned a token it gave before, which has too little time left; return a newly issued token',
+          : 'getToken() returned a token it gave before, which has too little time left; return a newly issued token',
       );
     }
     const remaining = (expiresAt ?? Date.now() + unknownLifetimeMs) - Date.now();
     if (remaining >= minimumLifetimeMs) return { token, remaining };
-    if (performance.now() - started.monotonic > creditedWaitMs) throw new Error(answeredLate(delivery));
+    if (performance.now() - started.monotonic > creditedWaitMs) throw failure(answeredLate(delivery));
     return { token, remaining: untrustedExpiryLifetimeMs };
   };
 
@@ -616,7 +606,7 @@ export const secureMapbox = (mapboxgl: MapboxGlNamespace, given: SecureMapboxOpt
   };
 
   const ready = refreshToken().then(() => {
-    if (getToken && state.stopped) throw new Error('mapbox-secure: stopped before the first token arrived');
+    if (getToken && state.stopped) throw failure('stopped before the first token arrived');
   });
   ready.catch(() => undefined);
   if (getToken) browserDocument?.addEventListener('visibilitychange', onVisible);
@@ -699,7 +689,7 @@ export const secureMapbox = (mapboxgl: MapboxGlNamespace, given: SecureMapboxOpt
     stop: () => {
       state.stopped = true;
       clearTimeout(state.timer);
-      state.fetching?.abort(new Error('mapbox-secure: stopped'));
+      state.fetching?.abort(failure('stopped'));
       Object.assign(state, {
         timer: undefined,
         timerAt: Number.POSITIVE_INFINITY,

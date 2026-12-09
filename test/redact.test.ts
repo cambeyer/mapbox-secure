@@ -6,12 +6,11 @@ import { describe, it } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import zlib from 'node:zlib';
 import { createRedactor, TokenInBodyError, TrailingDataError, UnproductiveBodyError } from '../src/redact.ts';
-import { ignore, REAL_TOKEN, wait } from './helpers.ts';
+import { ignore, REAL_TOKEN, TOKEN_SEGMENTS, wait } from './helpers.ts';
 
 const redactor = createRedactor(REAL_TOKEN);
-const segments = REAL_TOKEN.split('.').filter((segment) => segment.length >= 8);
-const leaks = (output: Buffer | string) => segments.some((segment) => output.includes(segment));
-const publicPrefix = REAL_TOKEN.indexOf(segments[0] ?? '');
+const leaks = (output: Buffer | string) => TOKEN_SEGMENTS.some((segment) => output.includes(segment));
+const publicPrefix = REAL_TOKEN.indexOf(TOKEN_SEGMENTS[0] ?? '');
 const minimumVisible = 8;
 
 const random = (seed: number) => {
@@ -111,7 +110,7 @@ describe('streaming redaction', () => {
     const output = await text(
       Readable.from([Buffer.from(`{"url":"x?access_token=${REAL_TOKEN.slice(0, -5)}`)]).pipe(redactor.stream()),
     );
-    assert.ok(!segments.some((segment) => output.includes(segment.slice(0, minimumVisible))));
+    assert.ok(!TOKEN_SEGMENTS.some((segment) => output.includes(segment.slice(0, minimumVisible))));
     assert.equal(output.length, `{"url":"x?access_token=${REAL_TOKEN.slice(0, -5)}`.length);
   });
 

@@ -112,7 +112,7 @@ export interface MapboxHandlerOptions<Principal> {
   http2?: boolean | undefined;
   /** `Referer` sent upstream, for URL-restricted tokens. */
   referer?: string | undefined;
-  /** Abort when nothing moves (no response headers, or no data in either direction) for this long; a browser that is behind gets four times as long. Default 15000. */
+  /** Abort when nothing moves (no response headers, or no data in either direction, where compressed data counts once it decodes to something) for this long; a browser that is behind gets four times as long. Default 15000. */
   timeoutMs?: number | undefined;
   /** HTTP/1.1 agent (implies `http2: false`). */
   agent?: Agent | undefined;

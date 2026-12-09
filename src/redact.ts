@@ -10,7 +10,7 @@ const expansionFloorBytes = 16 * 1024 * 1024;
 const expansionCeilingBytes = 64 * 1024 * 1024;
 const maximumExpansionRatio = 100;
 
-export const tooExpanded = (decodedBytes: number, compressedBytes: number) =>
+const tooExpanded = (decodedBytes: number, compressedBytes: number) =>
   decodedBytes >
   Math.min(expansionCeilingBytes, Math.max(expansionFloorBytes, compressedBytes * maximumExpansionRatio));
 
@@ -19,43 +19,59 @@ const compact = (chunk: Buffer) =>
     ? Buffer.from(chunk.buffer.slice(chunk.byteOffset, chunk.byteOffset + chunk.byteLength))
     : chunk;
 
-export class TrailingDataError extends Error {
-  constructor() {
-    super('Data after the end of the compressed body; the response was aborted');
-    this.name = 'TrailingDataError';
+export class BodyError extends Error {
+  constructor(name: string, message: string) {
+    super(message);
+    this.name = name;
   }
 }
 
-export class UnproductiveBodyError extends Error {
+export class TrailingDataError extends BodyError {
   constructor() {
-    super('Compressed data stopped producing output; the response was aborted');
-    this.name = 'UnproductiveBodyError';
+    super('TrailingDataError', 'Data after the end of the compressed body; the response was aborted');
   }
 }
 
-export class OversizedBodyError extends Error {
+export class UnproductiveBodyError extends BodyError {
   constructor() {
-    super('Compressed data expanded far beyond any map content; the response was aborted');
-    this.name = 'OversizedBodyError';
+    super('UnproductiveBodyError', 'Compressed data stopped producing output; the response was aborted');
   }
 }
 
-export class TokenInBodyError extends Error {
+export class OversizedBodyError extends BodyError {
   constructor() {
-    super('The Mapbox access token appeared in a binary response; the response was aborted');
-    this.name = 'TokenInBodyError';
+    super('OversizedBodyError', 'Compressed data expanded far beyond any map content; the response was aborted');
   }
 }
 
-export const expansionGuard = (decoder: Zlib): Transform => {
-  const tally = { decoded: 0 };
-  return new Transform({
-    highWaterMark: streamBufferBytes,
-    transform(chunk: Buffer, _encoding, callback) {
+export class TokenInBodyError extends BodyError {
+  constructor() {
+    super('TokenInBodyError', 'The Mapbox access token appeared in a binary response; the response was aborted');
+  }
+}
+
+export const bodyErrors = [TrailingDataError, UnproductiveBodyError, OversizedBodyError, TokenInBodyError];
+
+export const guardedDecoding = (decoder: Transform & Zlib): Transform[] => {
+  const tally = { decoded: 0, consumedAtOutput: 0 };
+  const guard = (check: (chunk: Buffer) => Error | null) =>
+    new Transform({
+      highWaterMark: streamBufferBytes,
+      transform(chunk: Buffer, _encoding, callback) {
+        callback(check(chunk), chunk);
+      },
+    });
+  return [
+    guard(() =>
+      decoder.bytesWritten - tally.consumedAtOutput > maximumUnreleasedBytes ? new UnproductiveBodyError() : null,
+    ),
+    decoder,
+    guard((chunk) => {
       tally.decoded += chunk.length;
-      callback(tooExpanded(tally.decoded, decoder.bytesWritten) ? new OversizedBodyError() : null, chunk);
-    },
-  });
+      tally.consumedAtOutput = decoder.bytesWritten;
+      return tooExpanded(tally.decoded, decoder.bytesWritten) ? new OversizedBodyError() : null;
+    }),
+  ];
 };
 
 export interface Redactor {
@@ -78,7 +94,6 @@ interface VerifyState {
 interface Segment {
   secret: Buffer;
   secretText: string;
-  redacted: Buffer;
   redactedText: string;
 }
 
@@ -92,7 +107,6 @@ export const createRedactor = (token: string): Redactor => {
     (part): Segment => ({
       secret: Buffer.from(part),
       secretText: part,
-      redacted: Buffer.alloc(part.length, 'x'),
       redactedText: 'x'.repeat(part.length),
     }),
   );

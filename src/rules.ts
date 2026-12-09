@@ -1,4 +1,4 @@
-import { decodeComponent, invalid } from './shared.ts';
+import { decodeComponent, invalid, optionsOf } from './shared.ts';
 import type { AllowRule, AuthorizedRequestInfo, Awaitable, RuleObject } from './types.ts';
 
 interface CompiledRule<Principal> {
@@ -17,9 +17,11 @@ const sequence = (chunks: readonly string[], wildcard: string, names: { count: n
   const [first = '', ...rest] = chunks;
   const last = rest.pop();
   if (last === undefined) return first;
-  const earliest = rest.map((chunk) => {
-    names.count += 1;
-    return `(?=(?<w${names.count}>${wildcard}*?${chunk}))\\k<w${names.count}>`;
+  const previous = names.count;
+  names.count += rest.length;
+  const earliest = rest.map((chunk, offset) => {
+    const name = `w${previous + offset + 1}`;
+    return `(?=(?<${name}>${wildcard}*?${chunk}))\\k<${name}>`;
   });
   return `${first}${earliest.join('')}${wildcard}*?${last}`;
 };
@@ -44,9 +46,10 @@ const pathMatcher = (path: string | RegExp): ((candidate: string) => boolean) =>
 
 const compileRule = <Principal>(rule: AllowRule<Principal>, index: number): CompiledRule<Principal> => {
   if (typeof rule === 'function') {
-    if (helpers.has(rule)) {
-      const call = `rules.${rule.name}(${['styles', 'tilesets'].includes(rule.name) ? '…' : ''})`;
-      return invalid(`allow[${index}] is rules.${rule.name} itself; call it: ${call}`);
+    const helper = helperNames.get(rule);
+    if (helper !== undefined) {
+      const call = `rules.${helper}(${['styles', 'tilesets'].includes(helper) ? '…' : ''})`;
+      return invalid(`allow[${index}] is rules.${helper} itself; call it: ${call}`);
     }
     return { name: rule.name || `allow[${index}]`, test: rule };
   }
@@ -54,16 +57,14 @@ const compileRule = <Principal>(rule: AllowRule<Principal>, index: number): Comp
     const matches = pathMatcher(rule);
     return { name: String(rule), test: (request) => matches(request.path) };
   }
-  const fields: RuleObject<Principal> =
-    typeof rule === 'object' && rule !== null
-      ? Object.fromEntries(Object.entries(rule).filter(([, value]) => value !== null && value !== undefined))
-      : {};
-  if (fields.path === undefined && fields.when === undefined)
+  const fields =
+    typeof rule === 'object' && rule !== null ? optionsOf(rule, ['name', 'path', 'when'], `allow[${index}]`) : {};
+  if (fields.path === undefined && fields.when === undefined) {
     return invalid(`allow[${index}] needs a path and/or when`);
-  const unknown = Object.keys(fields).filter((key) => !['name', 'path', 'when'].includes(key));
-  if (unknown.length > 0) invalid(`allow[${index}] has no field ${unknown.map((key) => `"${key}"`).join(', ')}`);
-  if (fields.when !== undefined && typeof fields.when !== 'function')
+  }
+  if (fields.when !== undefined && typeof fields.when !== 'function') {
     invalid(`allow[${index}].when must be a function`);
+  }
   if (fields.name !== undefined && typeof fields.name !== 'string') invalid(`allow[${index}].name must be a string`);
   const matches = fields.path === undefined ? () => true : pathMatcher(fields.path);
   const when = fields.when ?? (() => true);
@@ -108,7 +109,9 @@ const styles = (...ids: string[]): HelperRule => {
     .join('|')})`;
   return pathRule(
     `styles(${ids.join(', ')})`,
-    new RegExp(`^${style}(?:(?:/(?!draft(?:/|$))[\\w-]+)?/(?:sprite(?:@[\\d.]+x)?\\.(?:json|png)|iconset\\.pbf))?$`),
+    new RegExp(
+      `^${style}(?:(?:/(?![dD][rR][aA][fF][tT](?:/|$))[\\w-]+)?/(?:sprite(?:@[\\d.]+x)?\\.(?:json|png)|iconset\\.pbf))?$`,
+    ),
   );
 };
 
@@ -173,4 +176,6 @@ const directions = (...profiles: string[]): HelperRule => {
 
 export const rules = { styles, tilesets, fonts, models, mapRendering, geocoding, searchBox, directions };
 
-const helpers: ReadonlySet<unknown> = new Set(Object.values(rules));
+const helperNames: ReadonlyMap<unknown, string> = new Map(
+  Object.entries(rules).map(([name, helper]) => [helper, name]),
+);

@@ -2,7 +2,7 @@ import { Transform } from 'node:stream';
 
 export type ByteRange = { first: number; last?: number } | { suffix: number };
 
-export interface RangeWindow {
+interface RangeWindow {
   skip: number;
   take: number;
   span: number;

@@ -1,8 +1,9 @@
 import { randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import net, { type AddressInfo } from 'node:net';
+import net from 'node:net';
 import tls from 'node:tls';
 import zlib from 'node:zlib';
+import { listenOn } from '../net.ts';
 
 export type RawServerOptions =
   | {
@@ -200,9 +201,8 @@ export const startRawHttp2Server = async (options: RawServerOptions) => {
         serve,
       )
     : net.createServer(serve);
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   return {
-    port: (server.address() as AddressInfo).port,
+    port: await listenOn(server),
     close: () => {
       sockets.forEach((socket) => {
         socket.destroy();

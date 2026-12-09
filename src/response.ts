@@ -2,7 +2,7 @@ import type { Transform } from 'node:stream';
 import zlib, { type Zlib } from 'node:zlib';
 import { acceptsEncoding, isBinaryContentType, isJavaScriptContentType, responseHeaders } from './headers.ts';
 import { type ByteRange, narrowRange, sliceBody } from './range.ts';
-import { expansionGuard, type Redactor } from './redact.ts';
+import { guardedDecoding, type Redactor } from './redact.ts';
 import { rewriteThreeDTileUrls } from './tilejson.ts';
 import type { UpstreamResponse } from './upstream.ts';
 
@@ -12,7 +12,8 @@ export interface ResponsePlan {
   hasBody: boolean;
   expectedLength: number | undefined;
   emptyEncodedBody: Buffer | undefined;
-  transforms: () => Transform[];
+  compressed: boolean;
+  transforms: (onDecoded: () => void) => Transform[];
 }
 
 const chunkSize = 64 * 1024;
@@ -22,30 +23,15 @@ const gzipLevel = 1;
 const bodilessStatuses = [204, 205, 304];
 const lengthlessStatuses = [204, 205];
 
-const unzipEncodings = ['gzip', 'x-gzip'];
-
-interface Codec {
-  createDecoder: () => Transform & Zlib;
-  emptyBody: Buffer;
-}
-
-const unzip: Codec = {
-  createDecoder: () => zlib.createUnzip({ chunkSize }),
-  emptyBody: zlib.gzipSync(Buffer.alloc(0)),
-};
+const gzipEncodings = ['gzip', 'x-gzip'];
+const emptyGzipBody = zlib.gzipSync(Buffer.alloc(0));
+const createDecoder = (): Transform & Zlib => zlib.createUnzip({ chunkSize });
 
 const weakValidators = (ifNoneMatch: string | null) =>
   (ifNoneMatch ?? '')
     .split(',')
     .map((validator) => validator.trim())
     .flatMap((validator) => (validator.startsWith('W/') ? [validator.slice(2)] : []));
-
-const decoding = (codec: Codec) => {
-  const decoder = codec.createDecoder();
-  return [decoder, expansionGuard(decoder)];
-};
-
-const codecFor = (encoding: string): Codec | undefined => (unzipEncodings.includes(encoding) ? unzip : undefined);
 
 const responseEncoderFor = (acceptEncoding: string | null) =>
   acceptsEncoding(acceptEncoding, 'br')
@@ -90,7 +76,8 @@ export const planResponse = (
   const encoding = String(upstreamHeaders['content-encoding'] ?? 'identity')
     .trim()
     .toLowerCase();
-  const codec = codecFor(encoding);
+  const gzipped = gzipEncodings.includes(encoding);
+  const binary = isBinaryContentType(upstreamHeaders['content-type']);
   const transferCoding = upstreamHeaders['transfer-encoding'];
   if (!Number.isInteger(status) || status < 200 || status > 599) return `status ${status}`;
   if (status === 401) return 'status 401: Mapbox refused the access token';
@@ -102,11 +89,11 @@ export const planResponse = (
   if (isJavaScriptContentType(upstreamHeaders['content-type'])) {
     return `script content-type "${redactor.text(String(upstreamHeaders['content-type']))}"`;
   }
-  if (!bodyless && encoding !== 'identity' && !codec) {
+  if (!bodyless && encoding !== 'identity' && !gzipped) {
     return `content-encoding "${redactor.text(String(upstreamHeaders['content-encoding']))}"`;
   }
   const window =
-    status === 206 && range && codec === undefined
+    status === 206 && range && !gzipped
       ? narrowRange(range, upstreamHeaders['content-range'], redactor.overlap)
       : undefined;
   if (!bodyless && (status === 206 || (status !== 416 && upstreamHeaders['content-range'] !== undefined)) && !window) {
@@ -117,14 +104,10 @@ export const planResponse = (
   if (window && declaredLength !== undefined && declaredLength !== window.span) return 'partial content';
   const answer = window?.take === 0 ? 416 : status;
 
-  const passthrough =
-    codec !== undefined &&
-    isBinaryContentType(upstreamHeaders['content-type']) &&
-    acceptsEncoding(acceptEncoding, encoding);
-  const decodes = codec !== undefined && !passthrough;
-  const rewrites = tileJson && !passthrough && !isBinaryContentType(upstreamHeaders['content-type']);
-  const encoder =
-    decodes && !isBinaryContentType(upstreamHeaders['content-type']) ? responseEncoderFor(acceptEncoding) : undefined;
+  const passthrough = gzipped && binary && acceptsEncoding(acceptEncoding, encoding);
+  const decodes = gzipped && !passthrough;
+  const rewrites = tileJson && !binary;
+  const encoder = decodes && !binary ? responseEncoderFor(acceptEncoding) : undefined;
   const headers = responseHeaders(upstreamHeaders, status, redactor.text);
   const etag = headers.get('etag');
   const notModified = answer === 304;
@@ -135,8 +118,8 @@ export const planResponse = (
   if (weaken) headers.set('etag', `W/${etag}`);
   const outputEncoding = notModified ? undefined : passthrough ? encoding : encoder?.name;
   if (outputEncoding) headers.set('content-encoding', outputEncoding);
-  if (codec || answer === 304) headers.set('vary', 'accept-encoding');
-  if (length && (passthrough || !codec) && !rewrites && !lengthlessStatuses.includes(answer)) {
+  if (gzipped || notModified) headers.set('vary', 'accept-encoding');
+  if (length && (passthrough || !gzipped) && !rewrites && !lengthlessStatuses.includes(answer)) {
     headers.set('content-length', window ? String(window.take) : length);
   }
   if (window) headers.set('content-range', window.contentRange);
@@ -150,18 +133,16 @@ export const planResponse = (
     status: answer,
     headers,
     hasBody: method !== 'HEAD' && !bodilessStatuses.includes(answer),
-    emptyEncodedBody: decodes ? codec?.emptyBody : undefined,
+    emptyEncodedBody: decodes ? emptyGzipBody : undefined,
     expectedLength: window ? window.span : declaredLength,
-    transforms: () =>
-      codec === undefined
-        ? [redactor.stream(), ...(rewrites ? [rewriteThreeDTileUrls()] : []), ...(window ? [sliceBody(window)] : [])]
-        : passthrough
-          ? [redactor.verify(codec.createDecoder())]
-          : [
-              ...decoding(codec),
-              redactor.stream(),
-              ...(rewrites ? [rewriteThreeDTileUrls()] : []),
-              ...(encoder ? [encoder.create()] : []),
-            ],
+    compressed: gzipped,
+    transforms: (onDecoded) => {
+      const decoder = () => createDecoder().on('data', onDecoded);
+      if (passthrough) return [redactor.verify(decoder())];
+      const rewriting = rewrites ? [rewriteThreeDTileUrls()] : [];
+      return gzipped
+        ? [...guardedDecoding(decoder()), redactor.stream(), ...rewriting, ...(encoder ? [encoder.create()] : [])]
+        : [redactor.stream(), ...rewriting, ...(window ? [sliceBody(window)] : [])];
+    },
   };
 };

@@ -40,7 +40,7 @@ const sign = (secret: string, data: string) => createHmac('sha256', secret).upda
 const isFiniteNumber = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value);
 
 const minimumLifetimeSeconds = 10;
-const lifetimeMessage = `ttlSeconds must be a number of seconds, ${minimumLifetimeSeconds} or more`;
+const lifetimeMessage = `\`ttlSeconds\` must be a number of seconds, ${minimumLifetimeSeconds} or more`;
 const validLifetime = (value: unknown) => isFiniteNumber(value) && value >= minimumLifetimeSeconds;
 
 const serialized = (claims: Record<string, unknown>) => {
@@ -62,7 +62,7 @@ const parseClaims = (payload: string): Record<string, unknown> | null => {
 
 export const createClientTokens = (options: ClientTokensOptions): ClientTokens => {
   const weakSecretMessage =
-    'createClientTokens needs a secret of at least 32 characters (e.g. `openssl rand -base64 48`)';
+    'createClientTokens() needs a `secret` of at least 32 characters (e.g. `openssl rand -base64 48`)';
   const {
     secret,
     ttlSeconds = 900,
@@ -81,7 +81,7 @@ export const createClientTokens = (options: ClientTokensOptions): ClientTokens =
   }
   if (!validLifetime(ttlSeconds)) invalid(lifetimeMessage);
   if (!(isFiniteNumber(clockSkewSeconds) && clockSkewSeconds >= 0)) {
-    invalid('clockSkewSeconds must be a number of seconds, 0 or more');
+    invalid('`clockSkewSeconds` must be a number of seconds, 0 or more');
   }
 
   return {

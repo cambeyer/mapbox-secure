@@ -1,8 +1,14 @@
 import http, { type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from 'node:http';
-import type { AddressInfo, Server as NetServer } from 'node:net';
+import net from 'node:net';
+import { after, before, beforeEach, type TestContext } from 'node:test';
 import zlib from 'node:zlib';
+import { createMapboxHandler, type MapboxEvent, type MapboxHandlerOptions, rules } from '../src/index.ts';
+import { closeServer, ignore, listenOn, wait } from './net.ts';
+
+export { closeServer, ignore, listenOn, wait };
 
 export const REAL_TOKEN = 'pk.eyJ1IjoicmVhbC1hY2NvdW50IiwiYSI6InJlYWwtdG9rZW4ifQ.REALsecretSIGNATURE_123-xyz';
+export const TOKEN_SEGMENTS = REAL_TOKEN.split('.').filter((segment) => segment.length >= 8);
 export const TILE_BYTES = Buffer.from([0x1a, 0x05, 0x0a, 0x03, 0x72, 0x6f, 0x61, 0x64, 0x00, 0xff, 0x10, 0x20]);
 
 export interface RecordedRequest {
@@ -28,14 +34,14 @@ export interface Server {
   close: () => Promise<void>;
 }
 
-export const ignore = () => undefined;
-
-export const listenOn = async (server: NetServer) => {
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-  return (server.address() as AddressInfo).port;
+export const rawHttp1Upstream = async (context: TestContext, answer: (socket: net.Socket) => void) => {
+  const upstream = net.createServer((socket) => {
+    socket.on('error', ignore).once('data', () => answer(socket));
+  });
+  const port = await listenOn(upstream);
+  context.after(() => closeServer(upstream));
+  return `http://127.0.0.1:${port}`;
 };
-
-export const closeServer = (server: NetServer) => new Promise<void>((resolve) => server.close(() => resolve()));
 
 export const listen = async (server: http.Server): Promise<Server> => {
   const port = await listenOn(server);
@@ -108,7 +114,7 @@ const defaultRoutes: MockHandler = (request, response, url) => {
   return send(request, response, 'application/json', Buffer.from('{"message":"Not Found"}'), {}, 404);
 };
 
-export const startMockMapbox = async (): Promise<MockMapbox> => {
+export const startMockMapbox = async (context?: TestContext): Promise<MockMapbox> => {
   const requests: RecordedRequest[] = [];
   const handlers: { custom?: MockHandler | undefined } = {};
   const counters = { connections: 0 };
@@ -127,6 +133,7 @@ export const startMockMapbox = async (): Promise<MockMapbox> => {
     counters.connections += 1;
   });
   const server = await listen(httpServer);
+  context?.after(server.close);
   return {
     ...server,
     connections: () => counters.connections,
@@ -135,6 +142,47 @@ export const startMockMapbox = async (): Promise<MockMapbox> => {
       handlers.custom = handler;
     },
   };
+};
+
+export const useMockMapbox = () => {
+  const state: { mock?: MockMapbox } = {};
+  const mock = () => state.mock as MockMapbox;
+  before(async () => {
+    state.mock = await startMockMapbox();
+  });
+  after(() => mock().close());
+  beforeEach(() => {
+    mock().requests.length = 0;
+    mock().use(undefined);
+  });
+  return mock;
+};
+
+export const endpointWithEvents = <Principal = unknown>(options: Partial<MapboxHandlerOptions<Principal>>) => {
+  const events: MapboxEvent<Principal>[] = [];
+  const endpoint = createMapboxHandler({
+    accessToken: REAL_TOKEN,
+    authorize: () => true,
+    allow: [rules.mapRendering()],
+    onEvent: (event: MapboxEvent<Principal>) => events.push(event),
+    ...options,
+  } as MapboxHandlerOptions<Principal>);
+  return { endpoint, events };
+};
+
+export const serve = async (context: TestContext, listener: http.RequestListener) => {
+  const server = await startServer(listener);
+  context.after(server.close);
+  return server;
+};
+
+export const serveEndpoint = async <Principal = unknown>(
+  context: TestContext,
+  options: Partial<MapboxHandlerOptions<Principal>>,
+) => {
+  const { endpoint, events } = endpointWithEvents(options);
+  const server = await serve(context, endpoint.middleware);
+  return { endpoint, events, server, url: (path: string) => `${server.url}${path}` };
 };
 
 export interface RawResponse {
@@ -180,18 +228,27 @@ export const request = (
   });
 };
 
+export const cancelledStages = (events: MapboxEvent<unknown>[]) =>
+  events.map((event) => event.type === 'cancelled' && event.stage);
+
+export const appRequest = (path: string, init?: RequestInit) => new Request(`https://app.example.com${path}`, init);
+
 export const sku = (index = 0) => `101abcdefgh${String(index).padStart(2, '0')}`;
 
 export const tile = (index = 1, column = index) =>
   `/mapbox/v4/mapbox.mapbox-streets-v8/1/${column}/0.vector.pbf?sku=${sku(index)}`;
-
-export const wait = (milliseconds: number) => new Promise((resolve) => setTimeout(resolve, milliseconds));
 
 export const until = async (predicate: () => boolean, timeoutMs = 3000, started = Date.now()): Promise<void> => {
   if (predicate()) return;
   if (Date.now() - started > timeoutMs) throw new Error('until(): timed out');
   await wait(5);
   return until(predicate, timeoutMs, started);
+};
+
+export const timed = async (operation: () => unknown) => {
+  const started = performance.now();
+  await operation();
+  return performance.now() - started;
 };
 
 export const sequence = <Item, Result>(items: Item[], operation: (item: Item) => Promise<Result>) =>

@@ -3,17 +3,19 @@ import http, { type IncomingMessage } from 'node:http';
 import http2 from 'node:http2';
 import type { Socket } from 'node:net';
 import { Readable } from 'node:stream';
-import { after, before, beforeEach, describe, it } from 'node:test';
+import { after, before, beforeEach, describe, it, type TestContext } from 'node:test';
 import zlib from 'node:zlib';
 import { streamBody } from '../src/handler.ts';
-import { createMapboxHandler, type MapboxEvent, type MapboxHandlerOptions, rules } from '../src/index.ts';
+import type { MapboxEvent, MapboxHandlerOptions } from '../src/index.ts';
 import {
+  appRequest,
   closeServer,
+  endpointWithEvents,
   ignore,
   listenOn,
-  REAL_TOKEN,
   type Server,
   sequence,
+  serveEndpoint,
   startServer,
   tile,
   until,
@@ -162,24 +164,23 @@ const stages = (events: MapboxEvent[]) =>
       mock().behave(streamForever);
     });
 
-    const setup = async (overrides: Partial<MapboxHandlerOptions<{ id: string }>> = {}) => {
-      const events: MapboxEvent<{ id: string }>[] = [];
-      const endpoint = createMapboxHandler<{ id: string }>({
-        accessToken: REAL_TOKEN,
+    const setup = (context: TestContext, overrides: Partial<MapboxHandlerOptions<{ id: string }>> = {}) =>
+      serveEndpoint<{ id: string }>(context, {
         upstream: mock().url,
         http2: protocol === 'http2',
         authorize: () => ({ id: 'alice' }),
-        allow: [rules.mapRendering()],
-        onEvent: (event) => events.push(event),
         ...overrides,
       });
-      const server = await startServer(endpoint.middleware);
-      return { endpoint, server, events, url: (path: string) => `${server.url}${path}` };
+
+    const cancelBrowser = async (outgoing: http.ClientRequest, events: MapboxEvent[]) => {
+      outgoing.destroy();
+      await until(() => mock().calls[0]?.closedAt !== undefined, 1000);
+      await until(() => events.length > 0);
     };
 
-    it('never contacts Mapbox when cancelled while authorize runs, and aborts its signal', async () => {
+    it('never contacts Mapbox when cancelled while authorize runs, and aborts its signal', async (context) => {
       const seen: { signal?: AbortSignal; returned?: boolean } = {};
-      const endpoint = await setup({
+      const endpoint = await setup(context, {
         authorize: async (info) => {
           seen.signal = info.signal;
           await new Promise((resolve) => info.signal.addEventListener('abort', resolve, { once: true }));
@@ -187,63 +188,49 @@ const stages = (events: MapboxEvent[]) =>
           return { id: 'alice' };
         },
       });
-      try {
-        const { outgoing } = startRequest(endpoint.url(tile()));
-        await until(() => seen.signal !== undefined);
-        outgoing.destroy();
-        await until(() => seen.returned === true && endpoint.events.length > 0, 1000);
-        await new Promise(setImmediate);
-        assert.equal(mock().calls.length, 0);
-        assert.deepEqual(stages(endpoint.events), [['cancelled', 'authorizing']]);
-      } finally {
-        await endpoint.server.close();
-      }
+      const { outgoing } = startRequest(endpoint.url(tile()));
+      await until(() => seen.signal !== undefined);
+      outgoing.destroy();
+      await until(() => seen.returned === true && endpoint.events.length > 0, 1000);
+      await new Promise(setImmediate);
+      assert.equal(mock().calls.length, 0);
+      assert.deepEqual(stages(endpoint.events), [['cancelled', 'authorizing']]);
     });
 
-    it('aborts the upstream request while waiting for Mapbox to respond', async () => {
+    it('aborts the upstream request while waiting for Mapbox to respond', async (context) => {
       mock().behave(ignore);
-      const endpoint = await setup();
-      try {
-        const { outgoing } = startRequest(endpoint.url(tile()));
-        await until(() => mock().calls.length === 1);
-        outgoing.destroy();
-        await until(() => mock().calls[0]?.closedAt !== undefined, 1000);
-        await until(() => endpoint.events.length > 0);
-        assert.deepEqual(stages(endpoint.events), [['cancelled', 'awaiting-upstream']]);
-      } finally {
-        await endpoint.server.close();
-      }
+      const endpoint = await setup(context);
+      const { outgoing } = startRequest(endpoint.url(tile()));
+      await until(() => mock().calls.length === 1);
+      await cancelBrowser(outgoing, endpoint.events);
+      assert.deepEqual(stages(endpoint.events), [['cancelled', 'awaiting-upstream']]);
     });
 
     [
       ['uncompressed', streamForever],
       ['gzip re-encoded as brotli', gzipForever],
     ].forEach(([label, behaviour]) => {
-      it(`stops streaming from Mapbox as soon as the browser cancels (${label})`, async () => {
+      it(`stops streaming from Mapbox as soon as the browser cancels (${label})`, async (context) => {
         mock().behave(behaviour as Behaviour);
-        const endpoint = await setup();
-        try {
-          const { outgoing, state } = startRequest(endpoint.url(tile()), { 'accept-encoding': 'br, gzip' });
-          await until(() => state.bytes > 0, 2000);
-          outgoing.destroy();
-          await until(() => mock().calls[0]?.closedAt !== undefined, 1000);
-          const call = mock().calls[0];
-          const writtenAtClose = call?.bytesWritten ?? 0;
-          await wait(100);
-          assert.equal(call?.bytesWritten, writtenAtClose);
-          await until(() => endpoint.events.length > 0);
-          const [event] = endpoint.events;
-          assert.ok(
-            event?.type === 'cancelled' && event.stage === 'streaming' && event.bytes > 0,
-            JSON.stringify(stages(endpoint.events)),
-          );
-        } finally {
-          await endpoint.server.close();
-        }
+        const endpoint = await setup(context);
+        const { outgoing, state } = startRequest(endpoint.url(tile()), { 'accept-encoding': 'br, gzip' });
+        await until(() => state.bytes > 0, 2000);
+        outgoing.destroy();
+        await until(() => mock().calls[0]?.closedAt !== undefined, 1000);
+        const call = mock().calls[0];
+        const writtenAtClose = call?.bytesWritten ?? 0;
+        await wait(100);
+        assert.equal(call?.bytesWritten, writtenAtClose);
+        await until(() => endpoint.events.length > 0);
+        const [event] = endpoint.events;
+        assert.ok(
+          event?.type === 'cancelled' && event.stage === 'streaming' && event.bytes > 0,
+          JSON.stringify(stages(endpoint.events)),
+        );
       });
     });
 
-    it('resets a cancelled tile at once, even when only a little of it is left', async () => {
+    it('resets a cancelled tile at once, even when only a little of it is left', async (context) => {
       mock().behave((response) => {
         response.writeHead(200, {
           'content-type': 'application/octet-stream',
@@ -251,133 +238,108 @@ const stages = (events: MapboxEvent[]) =>
         });
         response.write(chunk);
       });
-      const endpoint = await setup();
-      try {
-        const { outgoing, state } = startRequest(endpoint.url(tile(1)));
-        await until(() => state.bytes > 0);
-        outgoing.destroy();
-        await until(() => mock().calls[0]?.closedAt !== undefined, 1000);
-        await until(() => endpoint.events.length > 0);
-        assert.deepEqual(stages(endpoint.events), [['cancelled', 'streaming']]);
-        mock().behave(respondOnce);
-        assert.equal(await (await fetch(endpoint.url(tile(2)))).text(), 'ok');
-      } finally {
-        await endpoint.server.close();
-      }
+      const endpoint = await setup(context);
+      const { outgoing, state } = startRequest(endpoint.url(tile(1)));
+      await until(() => state.bytes > 0);
+      await cancelBrowser(outgoing, endpoint.events);
+      assert.deepEqual(stages(endpoint.events), [['cancelled', 'streaming']]);
+      mock().behave(respondOnce);
+      assert.equal(await (await fetch(endpoint.url(tile(2)))).text(), 'ok');
     });
 
-    it('reports a stalled or truncated body as an error and lets go of Mapbox', async () => {
-      const endpoint = await setup({ timeoutMs: 150 });
-      try {
-        mock().behave((response) => {
-          response.writeHead(200, { 'content-type': 'application/octet-stream' });
-          response.write(chunk);
-        });
-        const stalled = startRequest(endpoint.url(tile(1)));
-        await until(() => mock().calls[0]?.closedAt !== undefined, 2000);
-        mock().behave((response) => {
-          response.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': '100000' });
-          response.write(chunk, () => response.destroy());
-        });
-        const truncated = startRequest(endpoint.url(tile(2)));
-        await until(() => endpoint.events.length === 2, 2000);
-        assert.deepEqual(
-          endpoint.events.map((event) => event.type),
-          ['error', 'error'],
-        );
-        await until(() => stalled.state.response?.complete === false || stalled.outgoing.destroyed, 2000);
-        assert.equal(truncated.state.response?.complete ?? false, false, 'the browser never sees a clean end');
-      } finally {
-        await endpoint.server.close();
-      }
+    it('reports a stalled or truncated body as an error and lets go of Mapbox', async (context) => {
+      const endpoint = await setup(context, { timeoutMs: 150 });
+      mock().behave((response) => {
+        response.writeHead(200, { 'content-type': 'application/octet-stream' });
+        response.write(chunk);
+      });
+      const stalled = startRequest(endpoint.url(tile(1)));
+      await until(() => mock().calls[0]?.closedAt !== undefined, 2000);
+      mock().behave((response) => {
+        response.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': '100000' });
+        response.write(chunk, () => response.destroy());
+      });
+      const truncated = startRequest(endpoint.url(tile(2)));
+      await until(() => endpoint.events.length === 2, 2000);
+      assert.deepEqual(
+        endpoint.events.map((event) => event.type),
+        ['error', 'error'],
+      );
+      await until(() => stalled.state.response?.complete === false || stalled.outgoing.destroyed, 2000);
+      assert.equal(truncated.state.response?.complete ?? false, false, 'the browser never sees a clean end');
     });
 
-    it('web handler: aborts upstream when the request signal fires or the body is cancelled', async () => {
+    it('web handler: aborts upstream when the request signal fires or the body is cancelled', async (context) => {
       mock().behave(ignore);
-      const { endpoint, server, events } = await setup();
-      try {
-        const controller = new AbortController();
-        const pending = endpoint.handleRequest(
-          new Request(`https://app.example.com${tile(1)}`, { signal: controller.signal }),
-        );
-        await until(() => mock().calls.length === 1);
-        controller.abort();
-        assert.equal((await pending).status, 499);
-        await until(() => mock().calls[0]?.closedAt !== undefined, 1000);
+      const { endpoint, events } = await setup(context);
+      const controller = new AbortController();
+      const pending = endpoint.handleRequest(appRequest(tile(1), { signal: controller.signal }));
+      await until(() => mock().calls.length === 1);
+      controller.abort();
+      assert.equal((await pending).status, 499);
+      await until(() => mock().calls[0]?.closedAt !== undefined, 1000);
 
-        mock().behave(streamForever);
-        const response = await endpoint.handleRequest(new Request(`https://app.example.com${tile(2)}`));
-        const reader = response.body?.getReader();
-        await reader?.read();
-        await reader?.cancel();
-        await until(() => mock().calls[1]?.closedAt !== undefined, 1000);
-        await until(() => events.length === 2);
+      mock().behave(streamForever);
+      const response = await endpoint.handleRequest(appRequest(tile(2)));
+      const reader = response.body?.getReader();
+      await reader?.read();
+      await reader?.cancel();
+      await until(() => mock().calls[1]?.closedAt !== undefined, 1000);
+      await until(() => events.length === 2);
 
-        mock().behave(streamEvery(10_000));
-        const leaving = new AbortController();
-        const slow = await endpoint.handleRequest(
-          new Request(`https://app.example.com${tile(3)}`, { signal: leaving.signal }),
-        );
-        const slowReader = slow.body?.getReader();
-        await slowReader?.read();
-        const waiting = slowReader?.read();
-        await new Promise((resolve) => setTimeout(resolve, 50));
-        leaving.abort();
-        await assert.rejects(
-          Promise.resolve(waiting),
-          { name: 'AbortError' },
-          'a cancellation is never a Mapbox failure',
-        );
-        await until(() => events.length === 3);
-        assert.deepEqual(stages(events), [
-          ['cancelled', 'awaiting-upstream'],
-          ['cancelled', 'streaming'],
-          ['cancelled', 'streaming'],
-        ]);
-      } finally {
-        await server.close();
-      }
+      mock().behave(streamEvery(10_000));
+      const leaving = new AbortController();
+      const slow = await endpoint.handleRequest(appRequest(tile(3), { signal: leaving.signal }));
+      const slowReader = slow.body?.getReader();
+      await slowReader?.read();
+      const waiting = slowReader?.read();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      leaving.abort();
+      await assert.rejects(
+        Promise.resolve(waiting),
+        { name: 'AbortError' },
+        'a cancellation is never a Mapbox failure',
+      );
+      await until(() => events.length === 3);
+      assert.deepEqual(stages(events), [
+        ['cancelled', 'awaiting-upstream'],
+        ['cancelled', 'streaming'],
+        ['cancelled', 'streaming'],
+      ]);
     });
 
-    it('survives hundreds of concurrent cancellations without leaking connections or listeners', async () => {
+    it('survives hundreds of concurrent cancellations without leaking connections or listeners', async (context) => {
       const warnings: Error[] = [];
       const onWarning = (warning: Error) => warnings.push(warning);
       process.on('warning', onWarning);
+      context.after(() => process.off('warning', onWarning));
       mock().behave(streamEvery(200));
       const earlier = new Set(mock().connections);
-      const endpoint = await setup();
-      try {
-        const waves = await sequence([0, 1, 2, 3, 4, 5], async (wave) => {
-          const opened = Array.from({ length: 50 }, (_unused, index) =>
-            startRequest(endpoint.url(tile((wave * 50 + index) % 90))),
-          );
-          await until(() => opened.every(({ state }) => state.bytes > 0), 10_000);
-          return opened;
-        });
-        const requests = waves.flat();
-        assert.equal(requests.length, 300);
-        requests.forEach(({ outgoing }) => {
-          outgoing.destroy();
-        });
-        await until(
-          () => mock().calls.length === 300 && mock().calls.every((call) => call.closedAt !== undefined),
-          5000,
+      const endpoint = await setup(context);
+      const waves = await sequence([0, 1, 2, 3, 4, 5], async (wave) => {
+        const opened = Array.from({ length: 50 }, (_unused, index) =>
+          startRequest(endpoint.url(tile((wave * 50 + index) % 90))),
         );
-        await until(() => endpoint.events.length === 300, 5000);
-        assert.ok(endpoint.events.every((event) => event.type === 'cancelled'));
-        if (protocol === 'http2') {
-          assert.ok(mock().opened() <= 3, 'HTTP/2 multiplexes up to 128 streams per warm connection');
-        } else await until(() => [...mock().connections].every((socket) => earlier.has(socket)), 5000);
-        mock().behave(respondOnce);
-        assert.equal(await (await fetch(endpoint.url(tile(1)))).text(), 'ok');
-        assert.deepEqual(
-          warnings.map((warning) => warning.name),
-          [],
-        );
-      } finally {
-        process.off('warning', onWarning);
-        await endpoint.server.close();
-      }
+        await until(() => opened.every(({ state }) => state.bytes > 0), 10_000);
+        return opened;
+      });
+      const requests = waves.flat();
+      assert.equal(requests.length, 300);
+      requests.forEach(({ outgoing }) => {
+        outgoing.destroy();
+      });
+      await until(() => mock().calls.length === 300 && mock().calls.every((call) => call.closedAt !== undefined), 5000);
+      await until(() => endpoint.events.length === 300, 5000);
+      assert.ok(endpoint.events.every((event) => event.type === 'cancelled'));
+      if (protocol === 'http2') {
+        assert.ok(mock().opened() <= 3, 'HTTP/2 multiplexes up to 128 streams per warm connection');
+      } else await until(() => [...mock().connections].every((socket) => earlier.has(socket)), 5000);
+      mock().behave(respondOnce);
+      assert.equal(await (await fetch(endpoint.url(tile(1)))).text(), 'ok');
+      assert.deepEqual(
+        warnings.map((warning) => warning.name),
+        [],
+      );
     });
   });
 });
@@ -386,10 +348,8 @@ describe('browsers connected over HTTP/2', () => {
   it('cancels Mapbox the moment the browser resets its stream, at every stage', async () => {
     const mock = await startMock('http1');
     mock.behave((response, call) => (call.path.includes('/1/3/') ? streamForever(response, call) : undefined));
-    const events: MapboxEvent[] = [];
     const authorizing = { holding: false };
-    const endpoint = createMapboxHandler({
-      accessToken: REAL_TOKEN,
+    const { endpoint, events } = endpointWithEvents({
       upstream: mock.url,
       authorize: async (info) => {
         if (!info.path.includes('/1/1/')) return true;
@@ -397,8 +357,6 @@ describe('browsers connected over HTTP/2', () => {
         await new Promise((resolve) => info.signal.addEventListener('abort', resolve, { once: true }));
         return true;
       },
-      allow: [rules.mapRendering()],
-      onEvent: (event) => events.push(event),
     });
     const server = http2.createServer((request, response) => endpoint.middleware(request, response));
     const session = http2.connect(`http://127.0.0.1:${await listenOn(server)}`);
@@ -436,14 +394,7 @@ describe('browsers connected over HTTP/2', () => {
 describe('browsers that leave early', () => {
   it('notices a browser that left before the handler ran, but not one whose request body was read', async () => {
     const mock = await startMock('http1');
-    const events: MapboxEvent[] = [];
-    const endpoint = createMapboxHandler({
-      accessToken: REAL_TOKEN,
-      upstream: mock.url,
-      authorize: () => ({ id: 'alice' }),
-      allow: [rules.mapRendering()],
-      onEvent: (event) => events.push(event),
-    });
+    const { endpoint, events } = endpointWithEvents({ upstream: mock.url, authorize: () => ({ id: 'alice' }) });
     const arrived = { count: 0 };
     const server = await startServer((request, response) => {
       arrived.count += 1;
@@ -485,6 +436,7 @@ describe('upstream bodies that stop without ending', () => {
         hasBody: true,
         expectedLength: undefined,
         emptyEncodedBody: undefined,
+        compressed: false,
         transforms: () => [],
       },
       {

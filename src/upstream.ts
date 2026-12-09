@@ -4,6 +4,7 @@ import https from 'node:https';
 import type { Socket } from 'node:net';
 import { finished, PassThrough, type Readable } from 'node:stream';
 import { TLSSocket } from 'node:tls';
+import { endedEarly } from './shared.ts';
 
 interface UpstreamRequest {
   method: string;
@@ -361,6 +362,10 @@ export const createHttp2Transport = ({
         }, delayMs).unref();
       };
       scheduleProbe(healthCheckMs);
+      const leave = () => {
+        clearTimeout(state.probe);
+        entry.active -= 1;
+      };
       const ending = { whole: false, arrived: false, save: (): void => undefined };
       const onResponse = (
         stream: ClientHttp2Stream,
@@ -397,7 +402,7 @@ export const createHttp2Transport = ({
                 ? 'Mapbox closed the connection mid-response'
                 : `HTTP/2 stream reset with code ${stream.rstCode}`,
             );
-          body.destroy(new Error('Mapbox ended the response early', { cause }));
+          body.destroy(endedEarly({ cause }));
         });
         resolve({
           status: Number(responseHeaders[':status'] ?? 502),
@@ -430,8 +435,7 @@ export const createHttp2Transport = ({
           )
           .once('error', (error) => reject(failure(error.message, error)))
           .once('close', () => {
-            clearTimeout(state.probe);
-            entry.active -= 1;
+            leave();
             entry.streams.delete(stream);
             if (stream.rstCode === http2.constants.NGHTTP2_CANCEL && stream.id !== undefined) countReset(entry);
             closeIfIdle(entry);
@@ -440,8 +444,8 @@ export const createHttp2Transport = ({
             reject(failure(`HTTP/2 stream closed before a response (code ${stream.rstCode})`));
           });
       } catch (error) {
-        clearTimeout(state.probe);
-        entry.active -= 1;
+        leave();
+        closeIfIdle(entry);
         reject(failure(error instanceof Error ? error.message : String(error), error));
       }
     });

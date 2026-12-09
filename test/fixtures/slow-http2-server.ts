@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import http2 from 'node:http2';
-import type { AddressInfo } from 'node:net';
 import { parentPort, workerData } from 'node:worker_threads';
+import { listenOn } from '../net.ts';
 
 export type SlowServerMessage = { type: 'listening'; port: number } | { type: 'stream' };
 
@@ -24,4 +24,4 @@ const server = (tls ? http2.createSecureServer(credentials()) : http2.createServ
   },
 );
 
-server.listen(0, '127.0.0.1', () => report({ type: 'listening', port: (server.address() as AddressInfo).port }));
+report({ type: 'listening', port: await listenOn(server) });

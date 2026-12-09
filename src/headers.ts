@@ -89,6 +89,12 @@ const alwaysRevalidate = (upstream: IncomingHttpHeaders, status: number) =>
     .some((name) => name.trim() === '*') ||
   /\bno-cache\b/i.test(String(upstream.pragma ?? ''));
 
+interface Directive {
+  name: string;
+  text: string;
+  capped?: boolean;
+}
+
 const privateCacheControl = (
   upstream: IncomingHttpHeaders,
   status: number,
@@ -100,32 +106,31 @@ const privateCacheControl = (
   }
   if (!wellQuoted.test(upstream['cache-control'] ?? '')) return { value: 'private, no-cache', capped: false };
   const limit = maximumCacheSeconds + age;
-  const capping = { capped: false };
-  const maxAge = (seconds: number) => {
-    capping.capped ||= seconds > limit;
-    return `max-age=${Math.min(seconds, limit)}`;
-  };
+  const maxAge = (seconds: number): Directive => ({
+    name: 'max-age',
+    text: `max-age=${Math.min(seconds, limit)}`,
+    capped: seconds > limit,
+  });
   const directives = ((upstream['cache-control'] ?? '').match(/(?:[^,"]|"(?:[^"\\]|\\.)*")+/g) ?? [])
     .map((directive) => directive.trim())
-    .flatMap((directive) => {
+    .flatMap((directive): Directive[] => {
       const [rawName = '', ...rest] = directive.split('=');
       const name = rawName.trim().toLowerCase();
       const argument = rest.join('=');
       if (name === '' || sharedCacheDirectives.includes(name)) return [];
       const seconds = /^\d+$/.test(argument) ? Number(argument) : undefined;
       if (staleDirectives.includes(name)) {
-        return seconds === undefined ? [] : [`${name}=${Math.min(seconds, maximumCacheSeconds)}`];
+        return seconds === undefined ? [] : [{ name, text: `${name}=${Math.min(seconds, maximumCacheSeconds)}` }];
       }
-      if (name !== 'max-age') return [directive];
-      return [maxAge(seconds ?? 0)];
+      return [name === 'max-age' ? maxAge(seconds ?? 0) : { name, text: directive }];
     });
-  const names = directives.map((directive) => directive.split('=')[0]?.trim().toLowerCase() ?? '');
-  const heuristic = heuristicStatuses.includes(status) && !names.some((name) => revalidatingDirectives.includes(name));
-  const lifetime = names.includes('max-age')
+  const heuristic =
+    heuristicStatuses.includes(status) && !directives.some(({ name }) => revalidatingDirectives.includes(name));
+  const lifetime = directives.some(({ name }) => name === 'max-age')
     ? undefined
     : (expiresLifetime(upstream) ?? (heuristic ? heuristicLifetime(upstream) : undefined));
-  const value = ['private', ...directives, ...(lifetime === undefined ? [] : [maxAge(lifetime)])].join(', ');
-  return { value, capped: capping.capped };
+  const all = lifetime === undefined ? directives : [...directives, maxAge(lifetime)];
+  return { value: ['private', ...all.map(({ text }) => text)].join(', '), capped: all.some(({ capped }) => capped) };
 };
 
 export const responseHeaders = (

@@ -1,5 +1,6 @@
 import net from 'node:net';
 import { parentPort } from 'node:worker_threads';
+import { listenOn } from '../net.ts';
 
 export type LateSettingsMessage = { type: 'listening'; port: number } | { type: 'connection' } | { type: 'http1' };
 
@@ -16,4 +17,4 @@ const server = net.createServer((socket) => {
   setTimeout(() => socket.write(emptySettings), 150);
 });
 
-server.listen(0, '127.0.0.1', () => report({ type: 'listening', port: (server.address() as net.AddressInfo).port }));
+report({ type: 'listening', port: await listenOn(server) });

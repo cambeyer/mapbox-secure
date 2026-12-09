@@ -2,6 +2,9 @@ export const PLACEHOLDER_TOKEN = 'pk.eyJ1IjoibWFwYm94LXNlY3VyZSIsImEiOiJwbGFjZWh
 export const TOKEN_HEADER = 'x-mapbox-secure-token';
 export const SKU_HEADER = 'x-mapbox-secure-sku';
 export const DEFAULT_BASE_PATH = '/mapbox';
+export const endedEarlyMessage = 'Mapbox ended the response early';
+
+export const endedEarly = (options?: ErrorOptions): Error => new Error(endedEarlyMessage, options);
 export const maximumTimerMs = 2_147_483_647;
 export const clientParameters: readonly string[] = ['access_token', 'sku'];
 
@@ -9,8 +12,23 @@ export const isRasterArrayPath = (path: string): boolean => /^\/rasterarrays\/v1
 
 export const trimTrailingSlashes = (value: string): string => value.replace(/\/+$/, '');
 
+export const failure = (message: string): Error => new Error(`mapbox-secure: ${message}`);
+
 export const invalid = (message: string): never => {
   throw new TypeError(`mapbox-secure: ${message}`);
+};
+
+export const validTimerMs = (value: unknown, name: string): number =>
+  typeof value === 'number' && value >= 1 && value <= maximumTimerMs
+    ? value
+    : invalid(`\`${name}\` must be between 1 and ${maximumTimerMs}`);
+
+export const plainWebUrl = 'must be an http(s) URL without a query or hash';
+
+export const isWebUrl = (url: URL | null | undefined): url is URL => ['http:', 'https:'].includes(url?.protocol ?? '');
+
+export const callSafely = <Value>(callback: ((value: Value) => unknown) | undefined, value: Value): void => {
+  void new Promise((resolve) => resolve(callback?.(value))).catch(() => undefined);
 };
 
 export const optionsOf = <Options extends object>(

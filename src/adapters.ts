@@ -1,10 +1,10 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { constants, type Http2ServerRequest, type Http2ServerResponse } from 'node:http2';
 import { finished, Readable, type Writable } from 'node:stream';
-import { type CoreHandler, type CoreResponse, jsonResponse } from './handler.ts';
+import { type CoreHandler, type CoreRequest, type CoreResponse, internalError, jsonResponse } from './handler.ts';
 import { nodeHeadersToWeb } from './headers.ts';
 import { stripBasePath } from './paths.ts';
-import { invalid, optionsOf, trimTrailingSlashes } from './shared.ts';
+import { endedEarly, invalid, optionsOf, trimTrailingSlashes } from './shared.ts';
 
 export interface HandlerExtras {
   /** Exposed to hooks as `request.context`. Defaults to the Node request or web `Request`. */
@@ -75,16 +75,12 @@ const mergedVary = (existing: unknown, added: string | undefined) => {
 const outward = (error: Error) =>
   error.name === 'AbortError'
     ? Object.assign(new Error(error.message), { name: 'AbortError', code: 'ERR_STREAM_PREMATURE_CLOSE' })
-    : new Error('Mapbox ended the response early');
+    : endedEarly();
 
 const cutOff = (response: ResponseTarget, error: Error) => {
   const cancelled = error.name === 'AbortError';
-  if (response.stream) {
-    if (cancelled) response.stream.close(constants.NGHTTP2_CANCEL);
-    else response.destroy(outward(error));
-    return;
-  }
-  response.destroy(cancelled ? undefined : outward(error));
+  if (cancelled && response.stream) response.stream.close(constants.NGHTTP2_CANCEL);
+  else response.destroy(cancelled ? undefined : outward(error));
 };
 
 const deliver = (body: Readable, response: ResponseTarget) => {
@@ -122,6 +118,23 @@ const extrasOf = (given: HandlerExtras | null | undefined, caller: string, onInv
   }
 };
 
+const answer = (
+  core: CoreHandler,
+  basePath: string,
+  target: string | null,
+  extras: HandlerExtras,
+  request: NodeRequest | Request,
+  details: Omit<CoreRequest, 'target' | 'context' | 'uncompressed'>,
+) =>
+  target === null
+    ? notMounted(basePath)
+    : core({
+        ...details,
+        target,
+        context: extras.context === undefined ? request : extras.context,
+        uncompressed: extras.uncompressed === true,
+      });
+
 const handleNode = async (
   core: CoreHandler,
   basePath: string,
@@ -130,9 +143,7 @@ const handleNode = async (
   given: HandlerExtras | null | undefined,
   next?: (error?: unknown) => void,
 ): Promise<void> => {
-  const extras = extrasOf(given, 'handleNode()', () =>
-    send(request, response, jsonResponse(500, 'Internal error'), false),
-  );
+  const extras = extrasOf(given, 'handleNode()', () => send(request, response, internalError(), false));
   try {
     const target = nodeTarget(request, basePath);
     if (target === null && next) return next();
@@ -143,24 +154,18 @@ const handleNode = async (
       if (!answered.byUs || !response.writableEnded) abort.abort();
     });
     if (response.destroyed || request.socket?.destroyed) abort.abort();
-    const result =
-      target === null
-        ? notMounted(basePath)
-        : await core({
-            method: request.method ?? 'GET',
-            target,
-            headers: nodeHeadersToWeb(request.headers),
-            ip: extras.ip ?? (typeof request.ip === 'string' ? request.ip : request.socket?.remoteAddress),
-            context: extras.context === undefined ? request : extras.context,
-            signal: abort.signal,
-            uncompressed: extras.uncompressed === true,
-            queuedForBrowser: () => response.writableLength,
-            answeredElsewhere: () => response.headersSent,
-          });
+    const result = await answer(core, basePath, target, extras, request, {
+      method: request.method ?? 'GET',
+      headers: nodeHeadersToWeb(request.headers),
+      ip: extras.ip ?? (typeof request.ip === 'string' ? request.ip : request.socket?.remoteAddress),
+      signal: abort.signal,
+      queuedForBrowser: () => response.writableLength,
+      answeredElsewhere: () => response.headersSent,
+    });
     answered.byUs = !abort.signal.aborted && !response.headersSent;
     send(request, response, result, abort.signal.aborted);
   } catch {
-    send(request, response, jsonResponse(500, 'Internal error'), false);
+    send(request, response, internalError(), false);
   }
 };
 
@@ -197,19 +202,12 @@ const handleRequest = async (
   const onAbort = () => abort.abort(request.signal.reason);
   if (request.signal.aborted) onAbort();
   else request.signal.addEventListener('abort', onAbort, { once: true });
-  const result =
-    target === null
-      ? notMounted(basePath)
-      : await core({
-          method: request.method,
-          target,
-          headers: request.headers,
-          ip: extras.ip,
-          context: extras.context === undefined ? request : extras.context,
-          signal: abort.signal,
-          uncompressed: extras.uncompressed === true,
-        });
-  const { status, headers, body } = result;
+  const { status, headers, body } = await answer(core, basePath, target, extras, request, {
+    method: request.method,
+    headers: request.headers,
+    ip: extras.ip,
+    signal: abort.signal,
+  });
   if (body instanceof Readable) return new Response(toWebStream(body, abort), { status, headers });
   request.signal.removeEventListener('abort', onAbort);
   return new Response(body === null || request.method === 'HEAD' ? null : new Uint8Array(body), { status, headers });
