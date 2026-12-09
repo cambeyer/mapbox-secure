@@ -1,12 +1,14 @@
 import {
-  callSafely,
+  asSearch,
   clientParameters,
   DEFAULT_BASE_PATH,
   failure,
+  getOrCreate,
   invalid,
   isRasterArrayPath,
+  isVisibleAscii,
   isWebUrl,
-  maximumTimerMs,
+  optional,
   optionsOf,
   PLACEHOLDER_TOKEN,
   SKU_HEADER,
@@ -15,35 +17,13 @@ import {
   validTimerMs,
   withoutParameters,
 } from '../shared.ts';
+import { configure, type MapboxGlNamespace, parseUrl } from './gl.ts';
+import { createKeeper, defaultTokenTimeoutMs } from './keeper.ts';
+import type { ClientTokenResponse } from './token-response.ts';
 
+export type { MapboxGlFunctions, MapboxGlNamespace, MapboxGlProperties } from './gl.ts';
+export type { ClientTokenResponse } from './token-response.ts';
 export { PLACEHOLDER_TOKEN, SKU_HEADER, TOKEN_HEADER };
-
-/** The `mapbox-gl` default export (`import mapboxgl from 'mapbox-gl'`, or the `mapboxgl` script-tag global). */
-export interface MapboxGlProperties {
-  version?: string;
-  accessToken: string | null | undefined;
-  baseApiUrl: string | null | undefined;
-  dracoUrl?: string;
-  meshoptUrl?: string;
-  buildingGenUrl?: string;
-}
-
-/** The `mapbox-gl/esm` module (`import * as mapboxgl from 'mapbox-gl/esm'`). */
-export interface MapboxGlFunctions {
-  version?: string;
-  setAccessToken: (token: string) => void;
-  setBaseApiUrl: (url: string) => void;
-  getDracoUrl?: () => string;
-  setDracoUrl?: (url: string) => void;
-  getMeshoptUrl?: () => string;
-  setMeshoptUrl?: (url: string) => void;
-  getBuildingGenUrl?: () => string;
-  setBuildingGenUrl?: (url: string) => void;
-}
-
-export type MapboxGlNamespace = MapboxGlProperties | MapboxGlFunctions | { default: MapboxGlProperties };
-
-export type ClientTokenResponse = string | { token: string; expiresAt?: number | string | Date | undefined };
 
 export interface SecureMapboxOptions {
   /** Where your mapbox-secure endpoint is mounted: a path on this origin or an absolute URL. Default `/mapbox`. */
@@ -52,13 +32,11 @@ export interface SecureMapboxOptions {
   getToken?: ((request: { signal: AbortSignal }) => Promise<ClientTokenResponse>) | undefined;
   /** How long one `getToken` call may take before it counts as failed and is retried. Default 15000. */
   tokenTimeoutMs?: number | undefined;
-  /** Called once for each failed background attempt to get a token (the first rejects `ready`). Errors it throws are ignored. */
+  /** Called once for each failed background attempt to get a token (the first rejects `ready`); errors it throws are ignored. Default: `console.warn` for the first failure until a token arrives again. */
   onTokenError?: ((error: unknown) => void) | undefined;
-  /** The origin GL JS's public WebAssembly decoders load from. Default `https://api.mapbox.com`; `false` leaves GL JS's choice. */
+  /** The origin GL JS's public WebAssembly decoders (and, with the default export, its RTL shaper and PMTiles plugin) load from. Default `https://api.mapbox.com`; `false` leaves them on the endpoint's origin. */
   staticAssetsOrigin?: string | false | undefined;
 }
-
-type TokenSource = NonNullable<SecureMapboxOptions['getToken']>;
 
 export interface RequestParameters {
   url: string;
@@ -67,7 +45,7 @@ export interface RequestParameters {
 
 export interface SecureMapbox {
   readonly baseUrl: string;
-  /** Settles with the first attempt to get a token: resolves on success (at once in cookie mode), rejects on failure. */
+  /** Settles with the first attempt to get a token: resolves on success (at once in cookie mode), rejects on failure or `stop()`. */
   readonly ready: Promise<void>;
   /** Pass as the Map `transformRequest` option. */
   transformRequest: (
@@ -76,227 +54,53 @@ export interface SecureMapbox {
     request?: { signal?: AbortSignal | undefined },
   ) => RequestParameters | Promise<RequestParameters>;
   refreshToken: () => Promise<void>;
+  /** Forgets the token, ignores `getToken` calls in flight and fetches a new token, e.g. on switching users; settles like `ready`. */
+  reset: () => Promise<void>;
+  /** A `fetch` for plugins: sends `https://api.mapbox.com` URLs and endpoint URLs through the endpoint with the token, and passes other URLs on. It may replace `globalThis.fetch`. */
+  fetch: (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
   /** Stops refreshing and forgets the per-user token, e.g. on logout or unmount. */
   stop: () => void;
 }
 
-interface Expiry {
-  wall: number;
-  monotonic: number;
-  skipped: number;
-}
-
-interface Accepted {
-  token: string;
-  remaining: number;
-  expiry?: Expiry | undefined;
-}
-
-interface Delivery {
-  response: ClientTokenResponse;
-  started: Expiry;
-  ignoredSignal: boolean;
-}
-
-const minimumDelayMs = 1_000;
-const expiryMarginMs = 30_000;
-const initialBackoffMs = 2_000;
-const maximumBackoffMs = 10_000;
-const requestRefreshMarginMs = 5_000;
-const refreshLeadMs = 2_000;
-const millisecondsThreshold = 1e12;
-const zoned = /(?:Z|[+-]\d\d:?\d\d|GMT|UTC?|[ECMP][SD]T)\s*(?:\([^)]*\))?$/i;
-const defaultTokenTimeoutMs = 15_000;
 const sessionReportIntervalMs = 2_000;
-const untrustedExpiryLifetimeMs = 30_000;
-const minimumLifetimeMs = 2 * requestRefreshMarginMs;
-const maximumPendingCalls = 2;
-const staleCallTimeouts = 4;
-const maximumOpenCalls = 4;
-const unknownLifetimeMs = 600_000;
-const unsignalledWaitMs = 300_000;
-const issuedAtPrecisionMs = 1_000;
-const outageMarginMs = 2_000;
-const clockStepMs = 1_000;
-const maximumRememberedTokens = 256;
-const fingerprintLength = 8;
-const seenTokenMinimumMs = requestRefreshMarginMs + refreshLeadMs + minimumDelayMs;
-const latestPlausibleExpiryMs = 1e14;
-const minimumVersion = { major: 3, minor: 26 };
-const modelHeadersMinor = 32;
-
-const assetAccessors = {
-  dracoUrl: ['getDracoUrl', 'setDracoUrl'],
-  meshoptUrl: ['getMeshoptUrl', 'setMeshoptUrl'],
-  buildingGenUrl: ['getBuildingGenUrl', 'setBuildingGenUrl'],
-} as const;
-
-type AssetKey = keyof typeof assetAccessors;
+const mapboxApiOrigin = 'https://api.mapbox.com';
+const baseUrlMessage = '`baseUrl` must be a path such as "/mapbox" or an http(s) URL';
+const requestFields = [
+  'method',
+  'signal',
+  'credentials',
+  'cache',
+  'redirect',
+  'referrer',
+  'referrerPolicy',
+  'integrity',
+  'keepalive',
+  'mode',
+] as const;
 
 const reportedSessions = new Map<string, Map<string, number>>();
-const seenTokens = new Map<string, Map<string, Expiry>>();
+const passedOn = new WeakMap<typeof fetch, typeof fetch>();
+const platformFetch = globalThis.fetch;
+const forwardedBy = new WeakMap<RequestInit, ReadonlySet<object>>();
+const looped = new WeakSet<RequestInit>();
+const markable = (init?: RequestInit): RequestInit =>
+  new Proxy(init ?? {}, { get: (target, key) => Reflect.get(target, key) });
+const loopMessage =
+  'the global fetch leads back into secure.fetch; install fetch wrappers that call secure.fetch after importing mapbox-secure/client';
 
-const deviceClock = { offset: Date.now() - performance.now(), skipped: 0, jumps: 0 };
-
-const followDeviceClock = () => {
-  const offset = Date.now() - performance.now();
-  const shift = offset - deviceClock.offset;
-  if (Math.abs(shift) <= clockStepMs) return;
-  Object.assign(deviceClock, {
-    offset,
-    skipped: deviceClock.skipped + Math.max(0, shift),
-    jumps: deviceClock.jumps + 1,
-  });
+const without = (url: URL, names: readonly string[], ...added: string[]) => {
+  url.search = asSearch(withoutParameters(url.search, names, ...added));
+  return url;
 };
-
-const expiryAfter = (remainingMs: number): Expiry => ({
-  wall: Date.now() + remainingMs,
-  monotonic: performance.now() + remainingMs,
-  skipped: deviceClock.skipped,
-});
-
-const timeLeft = (expiry: Expiry) => {
-  followDeviceClock();
-  return Math.min(
-    expiry.wall - Date.now(),
-    expiry.monotonic - (deviceClock.skipped - expiry.skipped) - performance.now(),
-  );
-};
-
-const mapFor = <Value>(maps: Map<string, Map<string, Value>>, baseUrl: string): Map<string, Value> => {
-  const existing = maps.get(baseUrl) ?? new Map<string, Value>();
-  maps.set(baseUrl, existing);
-  return existing;
-};
-
-const parseUrl = (value: string, base?: string): URL | undefined => {
-  try {
-    return new URL(value, base);
-  } catch {
-    return undefined;
-  }
-};
-
-const decodeClaims = (token: string): { iat?: unknown; exp?: unknown } => {
-  try {
-    const payload = (token.split('.')[1] ?? '').replace(/-/g, '+').replace(/_/g, '/');
-    return JSON.parse(atob(payload.padEnd(Math.ceil(payload.length / 4) * 4, '='))) ?? {};
-  } catch {
-    return {};
-  }
-};
-
-const toMilliseconds = (value: unknown) =>
-  typeof value === 'number' && Number.isFinite(value) ? value * 1000 : undefined;
-
-const parseTokenResponse = (response: ClientTokenResponse) => {
-  const given = typeof response === 'string' ? response : response?.token;
-  const token = typeof given === 'string' ? given.trim() : given;
-  if (typeof token !== 'string' || token === '') throw failure('getToken() returned no token');
-  if (/^[st]k\./i.test(token)) {
-    throw failure(
-      'getToken() returned a Mapbox secret or temporary token; return a per-user token from tokens.issue()',
-    );
-  }
-  if (!/^[\x21-\x7e]+$/.test(token)) {
-    throw failure('getToken() returned a token with characters that cannot go in a request header');
-  }
-  const stated: unknown = typeof response === 'string' ? undefined : response.expiresAt;
-  if (typeof stated === 'string' && /\d:\d\d/.test(stated) && !zoned.test(stated.trim())) {
-    throw failure(
-      'getToken() returned an expiresAt time without a time zone; add Z or an offset, or use epoch milliseconds',
-    );
-  }
-  const declared =
-    stated === undefined || stated === null
-      ? undefined
-      : stated instanceof Date
-        ? stated.getTime()
-        : typeof stated === 'string'
-          ? Date.parse(stated)
-          : stated;
-  if (declared !== undefined && !(typeof declared === 'number' && Number.isFinite(declared))) {
-    throw failure('getToken() returned an expiresAt that is not a date; use epoch milliseconds');
-  }
-  if (declared !== undefined && declared < millisecondsThreshold) {
-    throw failure('getToken() returned expiresAt in seconds; use epoch milliseconds');
-  }
-  if (token === PLACEHOLDER_TOKEN) {
-    throw failure('getToken() returned the placeholder token; return a per-user token');
-  }
-  const claims = decodeClaims(token);
-  const expiresAt = declared ?? toMilliseconds(claims.exp);
-  if (expiresAt !== undefined && expiresAt >= latestPlausibleExpiryMs) {
-    throw failure(
-      'getToken() returned an expiry far beyond any date; use epoch milliseconds for expiresAt and seconds for exp',
-    );
-  }
-  return { token, issuedAt: toMilliseconds(claims.iat), expiresAt };
-};
-
-const refreshDelay = (remaining: number) =>
-  Math.min(
-    Math.max(remaining / 2, Math.min(remaining * 0.75, remaining - expiryMarginMs)),
-    remaining - requestRefreshMarginMs - refreshLeadMs,
-  );
-
-const unconfigurable: () => never = () =>
-  invalid("could not configure Mapbox GL JS; pass the 'mapbox-gl' default export or the 'mapbox-gl/esm' module");
-
-const configure = (namespace: MapboxGlNamespace) => {
-  const unwrapped = (namespace as { default?: unknown } | null | undefined)?.default;
-  const gl = (typeof unwrapped === 'object' && unwrapped !== null ? unwrapped : (namespace ?? {})) as Partial<
-    MapboxGlProperties & MapboxGlFunctions
-  >;
-  if (typeof gl.version !== 'string') unconfigurable();
-  const [major = 0, minor = 0] = /^\d+\.\d+/.test(gl.version) ? gl.version.split('.').map(Number) : [];
-  if (major < minimumVersion.major || (major === minimumVersion.major && minor < minimumVersion.minor)) {
-    invalid(`Mapbox GL JS ${gl.version} is not supported; use 3.26 or later`);
-  }
-  const setters = typeof gl.setBaseApiUrl === 'function' && typeof gl.setAccessToken === 'function';
-  const assign = (baseUrl: string) => {
-    try {
-      if (setters) {
-        gl.setBaseApiUrl?.(baseUrl);
-        gl.setAccessToken?.(PLACEHOLDER_TOKEN);
-        return true;
-      }
-      gl.baseApiUrl = baseUrl;
-      gl.accessToken = PLACEHOLDER_TOKEN;
-      return gl.baseApiUrl === baseUrl && gl.accessToken === PLACEHOLDER_TOKEN;
-    } catch {
-      return false;
-    }
-  };
-  return {
-    modelHeaders: major > minimumVersion.major || minor >= modelHeadersMinor,
-    point: (baseUrl: string) => {
-      if (!assign(baseUrl)) unconfigurable();
-    },
-    asset: (key: AssetKey) => {
-      try {
-        return setters ? gl[assetAccessors[key][0]]?.() : gl[key];
-      } catch {
-        return undefined;
-      }
-    },
-    setAsset: (key: AssetKey, url: string) => {
-      if (setters) gl[assetAccessors[key][1]]?.(url);
-      else gl[key] = url;
-    },
-  };
-};
-
-const baseUrlMessage = '`baseUrl` must be a path such as /mapbox or an http(s) URL';
 
 export const secureMapbox = (mapboxgl: MapboxGlNamespace, given: SecureMapboxOptions = {}): SecureMapbox => {
   const options = optionsOf(
     given,
-    ['baseUrl', 'getToken', 'tokenTimeoutMs', 'onTokenError', 'staticAssetsOrigin'],
+    { baseUrl: true, getToken: true, tokenTimeoutMs: true, onTokenError: true, staticAssetsOrigin: true },
     'secureMapbox()',
   );
   const requested = options.baseUrl ?? DEFAULT_BASE_PATH;
-  if (typeof requested !== 'string' || /[?#]|[^\x21-\x7e]/.test(requested)) {
+  if (typeof requested !== 'string' || /[?#]/.test(requested) || !isVisibleAscii(requested)) {
     invalid(`${baseUrlMessage}, without ? or #`);
   }
   const absolute = /^[a-z][a-z\d+.-]*:/i.test(requested);
@@ -307,7 +111,9 @@ export const secureMapbox = (mapboxgl: MapboxGlNamespace, given: SecureMapboxOpt
   const resolved = parseUrl(rooted, globalThis.location?.href);
   if (!resolved) {
     return invalid(
-      globalThis.location ? baseUrlMessage : 'secureMapbox() must run in the browser (or be given an absolute baseUrl)',
+      globalThis.location
+        ? baseUrlMessage
+        : 'secureMapbox() ran outside the browser (during server rendering?); call it in the browser, for example in useEffect or a component loaded with next/dynamic and { ssr: false }, or pass an absolute baseUrl',
     );
   }
   if (!isWebUrl(resolved)) invalid('`baseUrl` must be an http(s) URL');
@@ -315,311 +121,43 @@ export const secureMapbox = (mapboxgl: MapboxGlNamespace, given: SecureMapboxOpt
   const baseUrl = `${resolved.origin}${basePath}`;
   const tokenTimeoutMs = validTimerMs(options.tokenTimeoutMs ?? defaultTokenTimeoutMs, 'tokenTimeoutMs');
   const assetsOrigin =
-    options.staticAssetsOrigin === false ? undefined : parseUrl(options.staticAssetsOrigin ?? 'https://api.mapbox.com');
+    options.staticAssetsOrigin === false ? undefined : parseUrl(options.staticAssetsOrigin ?? mapboxApiOrigin);
   const plainOrigin = isWebUrl(assetsOrigin) && assetsOrigin.href === `${assetsOrigin.origin}/`;
   if (options.staticAssetsOrigin !== false && !plainOrigin) {
     invalid('`staticAssetsOrigin` must be an http(s) origin such as https://cdn.example.com, or false');
   }
-  const { getToken } = options;
-  if (getToken !== undefined && typeof getToken !== 'function') {
-    invalid('`getToken` must be a function that returns a token');
-  }
-  if (options.onTokenError !== undefined && typeof options.onTokenError !== 'function') {
-    invalid('`onTokenError` must be a function');
-  }
+  const getToken = optional(options.getToken, 'function', '`getToken`');
+  const onTokenError = optional(options.onTokenError, 'function', '`onTokenError`');
   const gl = configure(mapboxgl);
   gl.point(baseUrl);
-  if (assetsOrigin) {
-    (Object.keys(assetAccessors) as AssetKey[]).forEach((key) => {
-      const current = parseUrl(String(gl.asset(key)));
-      if (current?.origin === resolved.origin && current.pathname.startsWith('/mapbox-gl-js/')) {
-        gl.setAsset(key, `${assetsOrigin.origin}${current.pathname}`);
-      }
-    });
-  }
-  const reportError = (error: unknown) => {
-    callSafely(options.onTokenError, error);
-  };
-  const browserDocument = globalThis.document;
-  const state: {
-    token: string;
-    expiry?: Expiry | undefined;
-    refreshAt: Expiry;
-    jumpsSeen: number;
-    inflight?: Promise<void> | undefined;
-    followUp?: Promise<void> | undefined;
-    fetching?: AbortController | undefined;
-    timer?: ReturnType<typeof setTimeout> | undefined;
-    timerAt: number;
-    backoff: number;
-    retryAt: number;
-    stopped: boolean;
-    waiting: (() => void)[];
-    sessions: Map<string, number>;
-    unclaimed?: Delivery | undefined;
-    explicitSince: number;
-  } = {
-    token: PLACEHOLDER_TOKEN,
-    refreshAt: expiryAfter(0),
-    jumpsSeen: deviceClock.jumps,
-    timerAt: Number.POSITIVE_INFINITY,
-    backoff: initialBackoffMs,
-    retryAt: 0,
-    stopped: false,
-    waiting: [],
-    sessions: mapFor(reportedSessions, baseUrl),
-    explicitSince: Number.NEGATIVE_INFINITY,
-  };
-  const remembered = mapFor(seenTokens, baseUrl);
-
-  const creditedWaitMs = Math.min(tokenTimeoutMs, defaultTokenTimeoutMs);
-
-  const valid = (marginMs: number) => {
-    followDeviceClock();
-    if (deviceClock.jumps !== state.jumpsSeen && marginMs > outageMarginMs) return false;
-    return state.token !== PLACEHOLDER_TOKEN && (state.expiry === undefined || timeLeft(state.expiry) >= marginMs);
-  };
-
-  const release = () => {
-    state.waiting.splice(0).forEach((resume) => {
-      resume();
-    });
-  };
-
-  const schedule = (delay: number) => {
-    clearTimeout(state.timer);
-    const wait = Math.min(maximumTimerMs, Math.max(minimumDelayMs, delay));
-    const idle = state.stopped || !getToken;
-    state.timerAt = idle ? Number.POSITIVE_INFINITY : performance.now() + wait;
-    state.timer = idle
-      ? undefined
-      : setTimeout(() => {
-          state.timer = undefined;
-          state.timerAt = Number.POSITIVE_INFINITY;
-          if (state.inflight === undefined) refreshToken().catch(reportError);
-        }, wait);
-  };
-
-  const pendingCalls = new Map<Promise<Delivery>, number>();
-  const staleCallMs = staleCallTimeouts * tokenTimeoutMs;
-  const requestToken = (fetchToken: TokenSource): Promise<Accepted> => {
-    const { unclaimed, explicitSince: notBefore } = state;
-    state.unclaimed = undefined;
-    if (unclaimed !== undefined && unclaimed.started.monotonic >= notBefore) {
-      return Promise.resolve(unclaimed).then(accept);
-    }
-    const controller = new AbortController();
-    state.fetching = controller;
-    const now = performance.now();
-    const live = [...pendingCalls.values()].filter((started) => now - started < staleCallMs);
-    const room = live.length < maximumPendingCalls && pendingCalls.size < maximumOpenCalls;
-    const timedOut = room
-      ? `getToken() did not finish within ${tokenTimeoutMs} ms`
-      : 'earlier getToken() calls are still running, so it was not called again; pass `signal` on to fetch';
-    const deadline = setTimeout(() => controller.abort(failure(timedOut)), tokenTimeoutMs);
-    const abandoned = new Promise<never>((_resolve, reject) => {
-      controller.signal.addEventListener('abort', () => reject(controller.signal.reason), { once: true });
-    });
-    const newest = room ? startCall(fetchToken, controller.signal) : undefined;
-    const eligible = [...pendingCalls].flatMap(([call, started]) => (started >= notBefore ? [call] : []));
-    const accepted = new Map(eligible.map((call) => [call, call.then(accept)] as const));
-    const newestAccepted = newest === undefined ? undefined : accepted.get(newest);
-    const outcome = Promise.race([
-      accepted.size === 0
-        ? new Promise<never>(() => undefined)
-        : Promise.any(accepted.values()).catch((aggregate: AggregateError) => {
-            throw aggregate.errors.at(-1) ?? aggregate;
-          }),
-      ...(newestAccepted === undefined ? [] : [newestAccepted.then(() => new Promise<never>(() => undefined))]),
-    ]);
-    return Promise.race([outcome, abandoned]).finally(() => {
-      clearTimeout(deadline);
-      controller.abort(failure('this getToken() call is no longer needed'));
-      if (state.fetching === controller) state.fetching = undefined;
-    });
-  };
-
-  const askAfterAnySleep = (fetchToken: TokenSource, signal: AbortSignal): Promise<Delivery> => {
-    followDeviceClock();
-    const started = expiryAfter(0);
-    return Promise.resolve({ signal })
-      .then((request) => (signal.aborted ? Promise.reject(signal.reason) : fetchToken(request)))
-      .then((response) => {
-        followDeviceClock();
-        const delivery = { response, started, ignoredSignal: signal.aborted };
-        if (deviceClock.skipped === started.skipped) return delivery;
-        try {
-          accept(delivery);
-        } catch {}
-        return askAfterAnySleep(fetchToken, signal);
-      });
-  };
-
-  const startCall = (fetchToken: TokenSource, signal: AbortSignal) => {
-    const call = askAfterAnySleep(fetchToken, signal);
-    pendingCalls.set(call, performance.now());
-    call.then(
-      (delivery) => {
-        pendingCalls.delete(call);
-        const notDue = state.retryAt === 0 && valid(requestRefreshMarginMs) && timeLeft(state.refreshAt) > 0;
-        if (state.inflight !== undefined || state.stopped || notDue) return;
-        state.unclaimed = delivery;
-        refreshToken().catch(reportError);
-      },
-      () => pendingCalls.delete(call),
-    );
-    return call;
-  };
-
-  const recordedFor = new WeakMap<Expiry, Delivery>();
-
-  const answeredLate = ({ started, ignoredSignal }: Delivery) => {
-    const tookMs = performance.now() - started.monotonic;
-    const after = `after ${Math.round(tookMs / 1000)} s`;
-    if (ignoredSignal) {
-      return 'getToken() answered so late that its token has too little time left; pass `signal` on to fetch';
-    }
-    return tookMs > tokenTimeoutMs
-      ? `getToken() answered so late (${after}, as when the device sleeps or the tab is throttled during a call) that its token has too little time left`
-      : `getToken() answered so late (${after}) that its token has too little time left; issue longer-lived tokens or answer sooner`;
-  };
-
-  const firstSeenExpiry = (started: Expiry, lifetime: number): Expiry => {
-    followDeviceClock();
-    if (deviceClock.skipped !== started.skipped) {
-      return {
-        ...started,
-        wall: started.wall + lifetime - issuedAtPrecisionMs,
-        monotonic: started.monotonic + lifetime - issuedAtPrecisionMs,
-      };
-    }
-    const lateness = Math.max(0, performance.now() - started.monotonic - creditedWaitMs);
-    return expiryAfter(lifetime - lateness - issuedAtPrecisionMs);
-  };
-
-  const accept = (delivery: Delivery): Accepted => {
-    const { response, started } = delivery;
-    const { token, issuedAt, expiresAt } = parseTokenResponse(response);
-    if (issuedAt !== undefined && expiresAt !== undefined) {
-      const key = `${issuedAt} ${expiresAt} ${token.slice(-fingerprintLength)}`;
-      const lifetime = expiresAt - issuedAt;
-      const seen = remembered.get(key);
-      if (seen === undefined && lifetime < minimumLifetimeMs) {
-        throw failure('getToken() returned a token that lives less than 10 seconds; issue longer-lived tokens');
-      }
-      const estimate = firstSeenExpiry(started, lifetime);
-      const expiry = seen ?? estimate;
-      if (expiry === estimate || timeLeft(estimate) < timeLeft(expiry)) {
-        Object.assign(expiry, estimate);
-        recordedFor.set(expiry, delivery);
-      }
-      remembered.delete(key);
-      remembered.set(key, expiry);
-      const [oldest] = remembered.keys();
-      if (remembered.size > maximumRememberedTokens && oldest !== undefined) remembered.delete(oldest);
-      const remaining = timeLeft(expiry);
-      if (remaining >= seenTokenMinimumMs) return { token, remaining, expiry };
-      throw failure(
-        recordedFor.get(expiry) === delivery
-          ? answeredLate(delivery)
-          : 'getToken() returned a token it gave before, which has too little time left; return a newly issued token',
-      );
-    }
-    const remaining = (expiresAt ?? Date.now() + unknownLifetimeMs) - Date.now();
-    if (remaining >= minimumLifetimeMs) return { token, remaining };
-    if (performance.now() - started.monotonic > creditedWaitMs) throw failure(answeredLate(delivery));
-    return { token, remaining: untrustedExpiryLifetimeMs };
-  };
-
-  const refreshToken = (): Promise<void> => {
-    if (!getToken || state.stopped) return Promise.resolve();
-    state.inflight ??= requestToken(getToken)
-      .then(
-        ({ token, remaining, expiry }) => {
-          if (state.stopped) return;
-          const delay = refreshDelay(remaining);
-          Object.assign(state, {
-            token,
-            expiry: expiry ?? (Number.isFinite(remaining) ? expiryAfter(remaining) : undefined),
-            refreshAt: expiryAfter(delay),
-            jumpsSeen: deviceClock.jumps,
-            backoff: initialBackoffMs,
-            retryAt: 0,
-          });
-          if (Number.isFinite(delay)) schedule(delay);
-          release();
-        },
-        (error: unknown) => {
-          if (state.stopped) return;
-          state.retryAt = performance.now() + state.backoff;
-          if (state.waiting.length > 0 || valid(0)) schedule(state.backoff);
-          state.backoff = Math.min(state.backoff * 2, maximumBackoffMs);
-          throw error;
-        },
-      )
-      .finally(() => {
-        state.inflight = undefined;
-      });
-    return state.inflight;
-  };
-
-  const nextToken = (signal?: AbortSignal): Promise<void> => {
-    if (state.stopped || signal?.aborted) return Promise.resolve();
-    const waiting = new Promise<void>((resume) => {
-      const abandon = () => {
-        const index = state.waiting.indexOf(settle);
-        if (index !== -1) state.waiting.splice(index, 1);
-        resume();
-      };
-      const settle = () => {
-        signal?.removeEventListener('abort', abandon);
-        resume();
-      };
-      state.waiting.push(settle);
-      signal?.addEventListener('abort', abandon, { once: true });
-    });
-    const retryIn = Math.max(minimumDelayMs, state.retryAt - performance.now());
-    if (state.inflight === undefined && state.timerAt - performance.now() > retryIn) schedule(retryIn);
-    return waiting;
-  };
-
-  const freshToken = (signal?: AbortSignal): Promise<void> => {
-    const fallBack = () => (valid(outageMarginMs) ? undefined : nextToken(signal));
-    if (state.retryAt > 0 && valid(outageMarginMs)) {
-      if (state.inflight === undefined && performance.now() >= state.retryAt) refreshToken().catch(reportError);
-      return Promise.resolve();
-    }
-    if (state.inflight !== undefined) return state.inflight.catch(fallBack);
-    if (performance.now() < state.retryAt) return Promise.resolve(fallBack());
-    return refreshToken().catch((error: unknown) => {
-      reportError(error);
-      return fallBack();
-    });
-  };
-
-  const onVisible = () => {
-    const stale = timeLeft(state.refreshAt) <= 0 || !valid(requestRefreshMarginMs);
-    const due = stale && performance.now() >= state.retryAt && state.inflight === undefined;
-    if (browserDocument?.visibilityState === 'visible' && due) {
-      refreshToken().catch(reportError);
+  if (assetsOrigin) gl.rehome(resolved.origin, assetsOrigin.origin);
+  const keeper = createKeeper({ getToken, tokenTimeoutMs, onTokenError, baseUrl });
+  const sessions = getOrCreate(reportedSessions, baseUrl, () => new Map<string, number>());
+  const captured = passedOn.get(globalThis.fetch) ?? globalThis.fetch;
+  const passing = { active: false };
+  const passOn = (input: RequestInfo | URL, init?: RequestInit, seen: ReadonlySet<object> = new Set()) => {
+    const marked = markable(init);
+    forwardedBy.set(marked, new Set([...seen, passing]));
+    passing.active = true;
+    try {
+      return captured(input, marked);
+    } finally {
+      passing.active = false;
     }
   };
 
-  const ready = refreshToken().then(() => {
-    if (getToken && state.stopped) throw failure('stopped before the first token arrived');
-  });
-  ready.catch(() => undefined);
-  if (getToken) browserDocument?.addEventListener('visibilitychange', onVisible);
-
-  const tokenHeaders = (): Record<string, string> =>
-    getToken && state.token !== PLACEHOLDER_TOKEN ? { [TOKEN_HEADER]: state.token } : {};
+  const tokenHeaders = (token: string | undefined): Record<string, string> => (token ? { [TOKEN_HEADER]: token } : {});
 
   const reportSession = (sku: string) => {
-    if ((state.sessions.get(sku) ?? Number.NEGATIVE_INFINITY) > performance.now()) return;
-    state.sessions.set(sku, Number.POSITIVE_INFINITY);
-    const retryLater = () => state.sessions.set(sku, performance.now() + sessionReportIntervalMs);
+    if ((sessions.get(sku) ?? Number.NEGATIVE_INFINITY) > performance.now()) return;
+    sessions.set(sku, Number.POSITIVE_INFINITY);
+    const retryLater = () => sessions.set(sku, performance.now() + sessionReportIntervalMs);
     void Promise.resolve()
-      .then(() => fetch(`${baseUrl}/map-sessions/v1?sku=${encodeURIComponent(sku)}`, { headers: tokenHeaders() }))
+      .then(() =>
+        passOn(`${baseUrl}/map-sessions/v1?sku=${encodeURIComponent(sku)}`, {
+          headers: tokenHeaders(keeper.token()),
+        }),
+      )
       .then((response) => {
         if (!response.ok) retryLater();
       }, retryLater);
@@ -633,72 +171,75 @@ export const secureMapbox = (mapboxgl: MapboxGlNamespace, given: SecureMapboxOpt
       : undefined;
   };
 
-  const build = (parsed: URL, resourceType: string | undefined): RequestParameters => {
+  const endpointTarget = (href: string) => {
+    const parsed = parseUrl(href, globalThis.location?.href ?? resolved.href);
+    return parsed?.origin === mapboxApiOrigin
+      ? new URL(`${baseUrl}${parsed.pathname}${parsed.search}`)
+      : parsed && endpointUrl(parsed.href);
+  };
+
+  const build = (parsed: URL, resourceType: string | undefined, token: string | undefined): RequestParameters => {
     const sku = parsed.searchParams.get('sku');
-    if (sku && (!getToken || valid(0))) reportSession(sku);
+    if (sku && keeper.valid(0)) reportSession(sku);
     const headersIgnored = resourceType === 'Model' && !gl.modelHeaders;
     if (headersIgnored || isRasterArrayPath(parsed.pathname.slice(basePath.length))) {
-      if (getToken && state.token !== PLACEHOLDER_TOKEN) {
-        const search = withoutParameters(parsed.search, ['access_token']);
-        parsed.search = `?${[search, `access_token=${encodeURIComponent(state.token)}`].filter(Boolean).join('&')}`;
-      }
-      return { url: parsed.href };
+      return {
+        url: (token ? without(parsed, ['access_token'], `access_token=${encodeURIComponent(token)}`) : parsed).href,
+      };
     }
-    const search = withoutParameters(parsed.search, clientParameters);
-    parsed.search = search ? `?${search}` : '';
     return {
-      url: parsed.href,
-      headers: { ...(sku ? { [SKU_HEADER]: sku } : {}), ...tokenHeaders() },
+      url: without(parsed, clientParameters).href,
+      headers: { ...(sku ? { [SKU_HEADER]: sku } : {}), ...tokenHeaders(token) },
     };
   };
 
-  return {
+  const secure: SecureMapbox = {
     baseUrl,
-    ready,
+    ready: keeper.ready,
     transformRequest: (url, resourceType, request) => {
       const parsed = endpointUrl(url);
-      if (!parsed) return { url };
-      if (!getToken || state.stopped || valid(requestRefreshMarginMs)) return build(parsed, resourceType);
-      const giveUp = new AbortController();
-      const limit = request?.signal ? undefined : setTimeout(() => giveUp.abort(), unsignalledWaitMs);
-      const signal = request?.signal ?? giveUp.signal;
-      const built = freshToken(signal).then(() => (signal.aborted ? { url } : build(parsed, resourceType)));
-      const abandon = { now: (): void => undefined };
-      const abandoned = new Promise<RequestParameters>((resolve) => {
-        abandon.now = () => resolve({ url });
-      });
-      if (signal.aborted) abandon.now();
-      else signal.addEventListener('abort', abandon.now, { once: true });
-      return Promise.race([built, abandoned]).finally(() => {
-        clearTimeout(limit);
-        signal.removeEventListener('abort', abandon.now);
+      return parsed
+        ? keeper.fresh(
+            request?.signal,
+            () => build(parsed, resourceType, keeper.token()),
+            () => build(parsed, resourceType, undefined),
+          )
+        : { url };
+    },
+    fetch: (input, init) => {
+      const seen = init && forwardedBy.get(init);
+      if (init && looped.has(init)) return Promise.reject(failure(loopMessage));
+      if (passing.active || seen?.has(passing)) {
+        const marked = markable(init);
+        looped.add(marked);
+        return platformFetch(input, marked);
+      }
+      if (seen) return passOn(input, init, seen);
+      return Promise.resolve().then(() => {
+        const original = typeof input === 'object' && 'url' in input ? input : undefined;
+        const target = endpointTarget(original?.url ?? String(input));
+        if (!target) return passOn(input, init);
+        const destination = without(target, ['access_token']);
+        const send = async (token: string | undefined) => {
+          const source = new Request(original ?? destination, init);
+          return passOn(destination, {
+            ...Object.fromEntries(requestFields.map((field) => [field, source[field]])),
+            headers: { ...Object.fromEntries(source.headers), ...tokenHeaders(token) },
+            body: source.body && (await source.arrayBuffer()),
+            ...(init?.priority ? { priority: init.priority } : {}),
+          });
+        };
+        return keeper.fresh(
+          init?.signal ?? original?.signal,
+          () => send(keeper.token()),
+          () => send(undefined),
+        );
       });
     },
-    refreshToken: () => {
-      state.explicitSince = performance.now();
-      const running = state.inflight;
-      if (running === undefined) return refreshToken();
-      state.followUp ??= running
-        .catch(() => undefined)
-        .then(() => {
-          state.followUp = undefined;
-          return refreshToken();
-        });
-      return state.followUp;
-    },
-    stop: () => {
-      state.stopped = true;
-      clearTimeout(state.timer);
-      state.fetching?.abort(failure('stopped'));
-      Object.assign(state, {
-        timer: undefined,
-        timerAt: Number.POSITIVE_INFINITY,
-        token: PLACEHOLDER_TOKEN,
-        expiry: undefined,
-        unclaimed: undefined,
-      });
-      browserDocument?.removeEventListener('visibilitychange', onVisible);
-      release();
-    },
+    refreshToken: keeper.refresh,
+    reset: keeper.reset,
+    stop: keeper.stop,
   };
+  passedOn.set(secure.fetch, captured);
+  return secure;
 };

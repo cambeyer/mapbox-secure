@@ -1,6 +1,6 @@
 import type { AddressInfo, Server } from 'node:net';
 
-export const ignore = () => undefined;
+export { ignore } from '../src/shared.ts';
 
 export const listenOn = async (server: Server) => {
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));

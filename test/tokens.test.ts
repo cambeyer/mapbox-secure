@@ -16,6 +16,16 @@ describe('client tokens', () => {
     );
   });
 
+  it('issues tokens for claims declared as an interface', () => {
+    interface SessionUser {
+      sub: string;
+      plan: string;
+    }
+    const user: SessionUser = { sub: 'user-1', plan: 'pro' };
+    const tokens = createClientTokens({ secret });
+    assert.equal(tokens.verify(tokens.issue(user).token)?.plan, 'pro');
+  });
+
   it('issues a different token every time, even for the same claims in the same second', (context) => {
     context.mock.timers.enable({ apis: ['Date'], now: 1_700_000_000_000 });
     const tokens = createClientTokens({ secret });
@@ -75,6 +85,16 @@ describe('client tokens', () => {
     assert.equal(tokens.verify(token), null);
   });
 
+  it('refuses tokens issued further in the future than the clock skew allows', (context) => {
+    context.mock.timers.enable({ apis: ['Date'], now: 1_700_000_060_000 });
+    const tokens = createClientTokens({ secret, ttlSeconds: 600, clockSkewSeconds: 5 });
+    const { token } = tokens.issue({ sub: 'user' });
+    context.mock.timers.setTime(1_700_000_055_000);
+    assert.ok(tokens.verify(token));
+    context.mock.timers.setTime(1_700_000_054_000);
+    assert.equal(tokens.verify(token), null);
+  });
+
   it('rotates secrets: new tokens use the first secret, old ones still verify', () => {
     const previous = createClientTokens({ secret });
     const rotated = createClientTokens({ secret: [`${secret}-new`, secret] });
@@ -82,11 +102,12 @@ describe('client tokens', () => {
     assert.equal(previous.verify(rotated.issue({ sub: 'user' }).token), null);
   });
 
-  it('refuses lifetimes and clock skews that would let tokens live forever', () => {
-    [Number.NaN, Number.POSITIVE_INFINITY, -1, '30' as unknown as number].forEach((clockSkewSeconds) => {
+  it('refuses lifetimes and clock skews that would let tokens live forever, or for days (milliseconds by mistake)', () => {
+    assert.doesNotThrow(() => createClientTokens({ secret }).issue({ sub: 'user' }, { ttlSeconds: 86_400 }));
+    [Number.NaN, Number.POSITIVE_INFINITY, -1, '30' as never].forEach((clockSkewSeconds) => {
       assert.throws(() => createClientTokens({ secret, clockSkewSeconds }), /clockSkewSeconds/);
     });
-    [Number.NaN, Number.POSITIVE_INFINITY, 0, 9, '900' as unknown as number].forEach((ttlSeconds) => {
+    [Number.NaN, Number.POSITIVE_INFINITY, 0, 9, 900_000, '900' as never].forEach((ttlSeconds) => {
       assert.throws(() => createClientTokens({ secret, ttlSeconds }), /ttlSeconds/);
       assert.throws(() => createClientTokens({ secret }).issue({ sub: 'user' }, { ttlSeconds }), /ttlSeconds/);
     });
@@ -101,11 +122,11 @@ describe('client tokens', () => {
   it('refuses weak secrets and Mapbox tokens as secrets', () => {
     assert.throws(() => createClientTokens({ secret: 'short' }), /at least 32/);
     assert.throws(() => createClientTokens({} as never), /at least 32/);
-    assert.throws(() => createClientTokens({ secret, ttl: 60 } as never), /has no option "ttl"/);
+    assert.throws(() => createClientTokens({ secret, ttl: 60 } as never), /has no option `ttl`/);
     assert.throws(() => createClientTokens({ secret }).issue({ sub: 'user', id: 1n } as never), /JSON values/);
     assert.throws(
       () => createClientTokens({ secret }).issue({ sub: 'user' }, { ttl: 60 } as never),
-      /has no option "ttl"/,
+      /has no option `ttl`/,
     );
     const sneaky = { sub: 'user', toJSON: () => ({ sub: 'user', exp: 9_999_999_999 }) };
     const { token, expiresAt } = createClientTokens({ secret }).issue(sneaky);

@@ -23,8 +23,13 @@ const wellQuoted = /^(?:[^"]|"(?:[^"\\]|\\.)*")*$/;
 const binaryContentType =
   /^(?:image\/|font\/|model\/|application\/(?:x-protobuf|protobuf|vnd\.mapbox-vector-tile|octet-stream|x-font-|font-))/i;
 
+export const headerList = (value: unknown): string[] =>
+  String(value ?? '')
+    .split(',')
+    .map((item) => item.trim());
+
 export const acceptsEncoding = (header: string | null, encoding: string): boolean => {
-  const entries = (header ?? '').split(',').map((entry) => {
+  const entries = headerList(header).map((entry) => {
     const [name = '', ...parameters] = entry.split(';').map((part) => part.trim().toLowerCase());
     return { name, refused: parameters.some((parameter) => /^q=0(?:\.0*)?$/.test(parameter)) };
   });
@@ -65,29 +70,23 @@ const parseHttpDate = (value: string | undefined): number => {
   return asctimeDate.test(text) ? Date.parse(`${text} GMT`) : Number.NaN;
 };
 
-const expiresLifetime = ({ expires, date }: IncomingHttpHeaders): number | undefined => {
-  if (expires === undefined) return undefined;
-  const lifetime = (parseHttpDate(expires) - (parseHttpDate(date) || Date.now())) / 1000;
-  return Number.isFinite(lifetime) ? Math.max(0, Math.floor(lifetime)) : 0;
-};
+const responseDate = (date: string | undefined) => parseHttpDate(date) || Date.now();
 
-const apparentAge = ({ date }: IncomingHttpHeaders): number => {
-  const seconds = Math.floor((Date.now() - parseHttpDate(date)) / 1000);
-  return Number.isFinite(seconds) && seconds > 0 ? seconds : 0;
-};
+const wholeSeconds = (milliseconds: number) =>
+  Number.isFinite(milliseconds) ? Math.max(0, Math.floor(milliseconds / 1000)) : 0;
 
-const heuristicLifetime = ({ 'last-modified': lastModified, date }: IncomingHttpHeaders): number | undefined => {
-  if (lastModified === undefined) return undefined;
-  const unchangedFor = ((parseHttpDate(date) || Date.now()) - parseHttpDate(lastModified)) / 1000;
-  return Number.isFinite(unchangedFor) ? Math.floor(Math.max(0, unchangedFor) / heuristicFraction) : 0;
-};
+const expiresLifetime = ({ expires, date }: IncomingHttpHeaders): number | undefined =>
+  expires === undefined ? undefined : wholeSeconds(parseHttpDate(expires) - responseDate(date));
+
+const apparentAge = ({ date }: IncomingHttpHeaders): number => wholeSeconds(Date.now() - parseHttpDate(date));
+
+const heuristicLifetime = ({ 'last-modified': lastModified, date }: IncomingHttpHeaders): number | undefined =>
+  lastModified === undefined
+    ? undefined
+    : wholeSeconds((responseDate(date) - parseHttpDate(lastModified)) / heuristicFraction);
 
 const alwaysRevalidate = (upstream: IncomingHttpHeaders, status: number) =>
-  status >= 400 ||
-  String(upstream.vary ?? '')
-    .split(',')
-    .some((name) => name.trim() === '*') ||
-  /\bno-cache\b/i.test(String(upstream.pragma ?? ''));
+  status >= 400 || headerList(upstream.vary).includes('*') || /\bno-cache\b/i.test(String(upstream.pragma ?? ''));
 
 interface Directive {
   name: string;
@@ -100,18 +99,19 @@ const privateCacheControl = (
   status: number,
   age: number,
 ): { value: string; capped: boolean } => {
+  const cacheControl = upstream['cache-control'] ?? '';
   if (alwaysRevalidate(upstream, status)) {
-    const noStore = /\bno-store\b/i.test(String(upstream['cache-control'] ?? ''));
+    const noStore = /\bno-store\b/i.test(cacheControl);
     return { value: noStore ? 'private, no-store' : 'private, no-cache', capped: false };
   }
-  if (!wellQuoted.test(upstream['cache-control'] ?? '')) return { value: 'private, no-cache', capped: false };
+  if (!wellQuoted.test(cacheControl)) return { value: 'private, no-cache', capped: false };
   const limit = maximumCacheSeconds + age;
   const maxAge = (seconds: number): Directive => ({
     name: 'max-age',
     text: `max-age=${Math.min(seconds, limit)}`,
     capped: seconds > limit,
   });
-  const directives = ((upstream['cache-control'] ?? '').match(/(?:[^,"]|"(?:[^"\\]|\\.)*")+/g) ?? [])
+  const directives = (cacheControl.match(/(?:[^,"]|"(?:[^"\\]|\\.)*")+/g) ?? [])
     .map((directive) => directive.trim())
     .flatMap((directive): Directive[] => {
       const [rawName = '', ...rest] = directive.split('=');
@@ -143,23 +143,25 @@ export const responseHeaders = (
   const givesFreshness = /(?:^|,\s*)(?:max-age=|no-cache|no-store)/i.test(cache.value);
   const keepsStoredFreshness = status === 304 && (upstream['cache-control'] === undefined || !givesFreshness);
   const sendsAge = !keepsStoredFreshness && (status !== 304 || age !== undefined || cache.capped);
-  return new Headers([
-    ...forwardedResponseHeaders.flatMap((name): [string, string][] => {
-      const value = upstream[name];
-      return typeof value === 'string' ? [[name, redact(value)]] : [];
-    }),
-    ...(sendsAge ? [['age', String(age ?? 0)] as [string, string]] : []),
-    ...(keepsStoredFreshness ? [] : [['cache-control', redact(cache.value)] as [string, string]]),
-    ['x-content-type-options', 'nosniff'],
-    ['content-security-policy', "sandbox; default-src 'none'"],
-  ]);
+  return new Headers({
+    ...Object.fromEntries(
+      forwardedResponseHeaders.flatMap((name): [string, string][] => {
+        const value = upstream[name];
+        return typeof value === 'string' ? [[name, redact(value)]] : [];
+      }),
+    ),
+    ...(sendsAge ? { age: String(age ?? 0) } : {}),
+    ...(keepsStoredFreshness ? {} : { 'cache-control': redact(cache.value) }),
+    'x-content-type-options': 'nosniff',
+    'content-security-policy': "sandbox; default-src 'none'",
+  });
 };
 
 const javaScriptContentType =
   /^\s*(?:(?:application|text)\/(?:x-)?(?:java|ecma)script|text\/(?:javascript1\.[0-5]|jscript|livescript))\s*(?:;|$)/i;
 
 export const isJavaScriptContentType = (contentType: string | undefined): boolean =>
-  (contentType ?? '').split(',').some((piece) => javaScriptContentType.test(piece));
+  headerList(contentType).some((piece) => javaScriptContentType.test(piece));
 
 export const isBinaryContentType = (contentType: string | undefined): boolean =>
   binaryContentType.test(contentType ?? '');

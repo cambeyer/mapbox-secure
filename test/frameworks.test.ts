@@ -1,13 +1,22 @@
 import assert from 'node:assert/strict';
+import { getEventListeners } from 'node:events';
 import net from 'node:net';
 import { describe, it, type TestContext } from 'node:test';
 import express from 'express';
 import Fastify from 'fastify';
-import { createClientTokens, type MapboxHandlerOptions, mapboxGlAssets, type NodeMiddleware } from '../src/index.ts';
+import {
+  createClientTokens,
+  type MapboxHandlerOptions,
+  mapboxGlAssets,
+  type NodeMiddleware,
+  TOKEN_HEADER,
+} from '../src/index.ts';
 import {
   appRequest,
   cancelledStages,
+  captureWarnings,
   endpointWithEvents,
+  ignore,
   listen,
   REAL_TOKEN,
   request,
@@ -15,7 +24,9 @@ import {
   serve,
   TILE_BYTES,
   tile,
+  timed,
   until,
+  useEnvironment,
   useMockMapbox,
   wait,
 } from './helpers.ts';
@@ -212,12 +223,12 @@ describe('Express', () => {
     );
   });
 
-  it('adds to the Vary header that CORS middleware set, instead of replacing it', async (context) => {
+  it('adds to the Vary header that CORS middleware set, instead of replacing or repeating it', async (context) => {
     const app = express();
     app.use(
       '/mapbox',
       (_incoming, response, next) => {
-        response.setHeader('vary', 'Origin');
+        response.setHeader('vary', 'Origin, Accept-Encoding');
         response.setHeader('access-control-allow-origin', 'https://app.example.com');
         next();
       },
@@ -274,7 +285,7 @@ describe('Express', () => {
     const statuses = await Promise.all([
       request(style),
       request(`${style}?access_token=${token}`),
-      request(style, { headers: { 'x-mapbox-secure-token': token } }),
+      request(style, { headers: { [TOKEN_HEADER]: token } }),
       request(`${style}?access_token=${token}x`),
     ]);
     assert.deepEqual(
@@ -310,7 +321,7 @@ describe('Connect-style mounting (Connect, Vite, Fastify middie)', () => {
 });
 
 describe('Fastify', () => {
-  it('works through handleNode with reply.hijack(), keeping headers set with reply.header()', async () => {
+  it('works through handleNode with reply.hijack(), keeping headers set with reply.header()', async (context) => {
     const fastify = Fastify();
     fastify.addHook('onRequest', async (_incoming, reply) => {
       reply.header('access-control-allow-origin', 'https://app.example.com');
@@ -332,20 +343,19 @@ describe('Fastify', () => {
     });
     await fastify.ready();
     const server = await listen(fastify.server);
-    try {
-      assert.equal((await request(`${server.url}/mapbox/styles/v1/mapbox/streets-v12`)).status, 401);
-      const tilejson = await request(`${server.url}/mapbox/v4/mapbox.mapbox-streets-v8.json`, {
-        headers: { 'x-test-user': 'alice', 'accept-encoding': 'gzip' },
-      });
-      assert.deepEqual(
-        [tilejson.status, tilejson.headers['access-control-allow-origin']],
-        [200, 'https://app.example.com'],
-      );
-      assert.ok(!tilejson.text.includes(REAL_TOKEN));
-    } finally {
+    context.after(async () => {
       await server.close();
       await fastify.close();
-    }
+    });
+    assert.equal((await request(`${server.url}/mapbox/styles/v1/mapbox/streets-v12`)).status, 401);
+    const tilejson = await request(`${server.url}/mapbox/v4/mapbox.mapbox-streets-v8.json`, {
+      headers: { 'x-test-user': 'alice', 'accept-encoding': 'gzip' },
+    });
+    assert.deepEqual(
+      [tilejson.status, tilejson.headers['access-control-allow-origin']],
+      [200, 'https://app.example.com'],
+    );
+    assert.ok(!tilejson.text.includes(REAL_TOKEN));
   });
 });
 
@@ -364,7 +374,7 @@ describe('web handler (Next.js route handlers, Hono, …)', () => {
     await (await mapbox.handleRequest(web, { context: null } as never)).arrayBuffer();
     await assert.rejects(
       mapbox.handleRequest(web, { uncompresed: true } as never),
-      /handleRequest\(\) has no option "uncompresed"/,
+      /handleRequest\(\) has no option `uncompresed`/,
     );
     await assert.rejects(
       mapbox.handleRequest(web, { uncompressed: 'true' } as never),
@@ -378,7 +388,7 @@ describe('web handler (Next.js route handlers, Hono, …)', () => {
     });
     assert.equal((await request(`${server.url}${tile(2)}`)).status, 200);
     assert.equal((await request(`${server.url}${tile(3)}`)).status, 500);
-    assert.match(String(failures[0]), /handleNode\(\) has no option "uncompresed"/);
+    assert.match(String(failures[0]), /handleNode\(\) has no option `uncompresed`/);
     assert.deepEqual(seen.slice(0, 3), [web, web, web]);
     assert.equal(typeof (seen[3] as { method?: unknown } | undefined)?.method, 'string');
   });
@@ -433,6 +443,80 @@ describe('web handler (Next.js route handlers, Hono, …)', () => {
       [401, 404, 200],
     );
     assert.equal(await responses[2]?.text(), '');
+  });
+
+  it('names the basePath to set when the path reaches it under another prefix, and warns once', async (context) => {
+    const warnings = captureWarnings(context, 'MAPBOX_SECURE_MOUNT');
+    const paths = ['/api/mapbox/styles/v1/mapbox/streets-v12', '/api/mapbox/styles/v1/mapbox/streets-v12/', '/other'];
+    const messages = await sequence(paths, async (path) => {
+      const response = await endpoint().handleRequest(appRequest(path, { headers: { cookie: 'sid=1' } }));
+      return ((await response.json()) as { message: string }).message;
+    });
+    const mismatch = 'received "/api/mapbox/styles/v1/…", but basePath is "/mapbox"; set basePath: "/api/mapbox"';
+    assert.deepEqual(messages, [
+      `Not found: ${mismatch}`,
+      `Not found: ${mismatch}`,
+      'Not found: this mapbox-secure handler serves paths under "/mapbox"',
+    ]);
+    await wait(10);
+    assert.deepEqual(
+      warnings.map((warning) => warning.message),
+      [`mapbox-secure: answered 404: ${mismatch}`],
+    );
+  });
+
+  it('looks for the Mapbox path only near the start, so long unmatched paths stay cheap', async () => {
+    const deep = '/a/b/c/d/e/f/g/h/i/mapbox/styles/v1/mapbox/streets-v12';
+    const long = `/x${'/a'.repeat(2_000)}`;
+    const deepAnswer = await endpoint().handleRequest(appRequest(deep));
+    const elapsed = await timed(() =>
+      sequence(Array.from({ length: 20 }), () => endpoint().handleRequest(appRequest(long))),
+    );
+    assert.deepEqual(await deepAnswer.json(), {
+      message: 'Not found: this mapbox-secure handler serves paths under "/mapbox"',
+    });
+    assert.ok(elapsed < 100, `20 long unmatched paths took ${Math.round(elapsed)} ms`);
+  });
+
+  it('sends bodies uncompressed under Next.js unless told otherwise, since Next.js drops Content-Encoding', async (context) => {
+    useEnvironment(context, 'NEXT_RUNTIME')('nodejs');
+    const encodings = await sequence([{}, { uncompressed: false }], async (extras) => {
+      const web = appRequest(tile(3, 0), { headers: { cookie: 'sid=1', 'accept-encoding': 'gzip' } });
+      const response = await endpoint().handleRequest(web, extras);
+      await response.arrayBuffer();
+      return response.headers.get('content-encoding');
+    });
+    assert.deepEqual(encodings, [null, 'gzip']);
+  });
+
+  it('asks Cloudflare Workers to send bodies as they are, instead of compressing them again', async (context) => {
+    const constructed = context.mock.method(globalThis, 'Response');
+    const statuses = await sequence([tile(3, 0), '/other'], async (path) => {
+      const web = appRequest(path, { headers: { cookie: 'sid=1', 'accept-encoding': 'gzip' } });
+      const response = await endpoint().handleRequest(web);
+      await response.arrayBuffer();
+      return response.status;
+    });
+    assert.deepEqual(statuses, [200, 404]);
+    assert.deepEqual(
+      constructed.mock.calls.map((call) => (call.arguments[1] as { encodeBody?: string }).encodeBody),
+      ['manual', 'manual'],
+    );
+  });
+
+  it('stops listening to the request signal once a streamed body ends or is cancelled, which Deno warns about', async () => {
+    const listeners = await sequence(['read', 'cancel'], async (ending) => {
+      const web = appRequest(tile(3, 0), { headers: { cookie: 'sid=1' } });
+      const response = await endpoint().handleRequest(web);
+      const before = getEventListeners(web.signal, 'abort').length;
+      await (ending === 'read' ? response.arrayBuffer() : response.body?.cancel());
+      await until(() => getEventListeners(web.signal, 'abort').length === 0, 500).catch(ignore);
+      return [before, getEventListeners(web.signal, 'abort').length];
+    });
+    assert.deepEqual(listeners, [
+      [1, 0],
+      [1, 0],
+    ]);
   });
 });
 

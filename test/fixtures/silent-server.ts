@@ -1,9 +1,9 @@
 import net from 'node:net';
 import { parentPort } from 'node:worker_threads';
-import { listenOn } from '../net.ts';
+import { ignore, listenOn } from '../net.ts';
 
 const server = net.createServer((socket) => {
-  socket.on('error', () => undefined);
+  socket.on('error', ignore);
   parentPort?.postMessage({ type: 'connection' });
 });
 

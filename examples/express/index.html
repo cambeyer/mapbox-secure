@@ -81,7 +81,7 @@
       };
       document.querySelector('#base-url').textContent = secure.baseUrl;
       document.querySelector('#try-blocked').addEventListener('click', async () => {
-        const response = await fetch('/mapbox/geocoding/v5/mapbox.places/empire%20state.json');
+        const response = await secure.fetch('https://api.mapbox.com/geocoding/v5/mapbox.places/empire%20state.json');
         document.querySelector('#blocked-result').textContent = `${response.status} ${(await response.json()).message}`;
       });
 

@@ -1,7 +1,7 @@
 import { Transform } from 'node:stream';
 import type { Zlib } from 'node:zlib';
 
-export const streamBufferBytes = 16 * 1024;
+const streamBufferBytes = 16 * 1024;
 const decodeBatchBytes = 64 * 1024;
 const minimumPartialSecret = 8;
 const maximumUnreleasedBytes = 1024 * 1024;
@@ -18,6 +18,19 @@ const compact = (chunk: Buffer) =>
   chunk.byteLength * 2 < chunk.buffer.byteLength
     ? Buffer.from(chunk.buffer.slice(chunk.byteOffset, chunk.byteOffset + chunk.byteLength))
     : chunk;
+
+export const tap = (onChunk: (chunk: Buffer) => unknown, onFlush?: (push: (chunk: Buffer) => void) => unknown) =>
+  new Transform({
+    highWaterMark: streamBufferBytes,
+    transform(chunk: Buffer, _encoding, callback) {
+      const outcome = onChunk(chunk);
+      callback(outcome instanceof Error ? outcome : null, chunk);
+    },
+    flush(callback) {
+      const outcome = onFlush?.((chunk) => this.push(chunk));
+      callback(outcome instanceof Error ? outcome : null);
+    },
+  });
 
 export class BodyError extends Error {
   constructor(name: string, message: string) {
@@ -54,19 +67,12 @@ export const bodyErrors = [TrailingDataError, UnproductiveBodyError, OversizedBo
 
 export const guardedDecoding = (decoder: Transform & Zlib): Transform[] => {
   const tally = { decoded: 0, consumedAtOutput: 0 };
-  const guard = (check: (chunk: Buffer) => Error | null) =>
-    new Transform({
-      highWaterMark: streamBufferBytes,
-      transform(chunk: Buffer, _encoding, callback) {
-        callback(check(chunk), chunk);
-      },
-    });
   return [
-    guard(() =>
+    tap(() =>
       decoder.bytesWritten - tally.consumedAtOutput > maximumUnreleasedBytes ? new UnproductiveBodyError() : null,
     ),
     decoder,
-    guard((chunk) => {
+    tap((chunk) => {
       tally.decoded += chunk.length;
       tally.consumedAtOutput = decoder.bytesWritten;
       return tooExpanded(tally.decoded, decoder.bytesWritten) ? new OversizedBodyError() : null;
@@ -97,11 +103,6 @@ interface Segment {
   redactedText: string;
 }
 
-const replaceEvery = (buffer: Buffer, segment: Segment): Buffer =>
-  buffer.includes(segment.secret)
-    ? Buffer.from(buffer.toString('latin1').replaceAll(segment.secretText, segment.redactedText), 'latin1')
-    : buffer;
-
 export const createRedactor = (token: string): Redactor => {
   const segments = [...new Set(token.split(/[^\w-]+/).filter((part) => part.length >= 8))].map(
     (part): Segment => ({
@@ -111,8 +112,11 @@ export const createRedactor = (token: string): Redactor => {
     }),
   );
   const overlap = Math.max(0, ...segments.map(({ secret }) => secret.length - 1));
-  const redactBuffer = (buffer: Buffer) => segments.reduce((result, segment) => replaceEvery(result, segment), buffer);
+  const text = (value: string) =>
+    segments.reduce((result, { secretText, redactedText }) => result.replaceAll(secretText, redactedText), value);
   const contains = (buffer: Buffer) => segments.some(({ secret }) => buffer.includes(secret));
+  const redactBuffer = (buffer: Buffer) =>
+    contains(buffer) ? Buffer.from(text(buffer.toString('latin1')), 'latin1') : buffer;
   const scanner = () => {
     const rolling: { carry: Buffer } = { carry: Buffer.alloc(0) };
     return {
@@ -146,8 +150,7 @@ export const createRedactor = (token: string): Redactor => {
 
   return {
     overlap,
-    text: (value) =>
-      segments.reduce((result, { secretText, redactedText }) => result.replaceAll(secretText, redactedText), value),
+    text,
 
     stream: () => {
       const state: { carry: Buffer } = { carry: Buffer.alloc(0) };
@@ -176,8 +179,8 @@ export const createRedactor = (token: string): Redactor => {
       const verifier = new Transform({
         readableHighWaterMark: streamBufferBytes,
         writableHighWaterMark: decodeBatchBytes,
-        writev(chunks, callback) {
-          this._write(Buffer.concat(chunks.map(({ chunk }) => chunk as Buffer)), 'binary', callback);
+        writev(chunks: { chunk: Buffer }[], callback) {
+          this._write(Buffer.concat(chunks.map(({ chunk }) => chunk)), 'binary', callback);
         },
         transform(chunk: Buffer, _encoding, callback) {
           state.found ||= scanRaw.scan(chunk);

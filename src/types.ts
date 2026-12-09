@@ -27,7 +27,10 @@ export interface AuthorizedRequestInfo<Principal = unknown> extends MapboxReques
   readonly principal: Principal;
 }
 
-export type AuthorizeFunction<Principal> = (
+/** The request as far as it got: `principal` is set once `authorize` has allowed it. */
+export type ReportedRequestInfo<Principal = unknown> = MapboxRequestInfo & { readonly principal?: Principal };
+
+export type AuthorizeFunction<Principal = unknown> = (
   request: MapboxRequestInfo,
 ) => Awaitable<Principal | false | null | undefined>;
 
@@ -71,7 +74,7 @@ export type MapboxEvent<Principal = unknown> =
     }
   | {
       type: 'cancelled';
-      request: MapboxRequestInfo;
+      request: ReportedRequestInfo<Principal>;
       stage: CancelStage;
       /** Bytes written to the response before the browser went away (some may not have reached it). */
       bytes: number;
@@ -80,18 +83,19 @@ export type MapboxEvent<Principal = unknown> =
       rule?: string | null;
       allowlisted?: boolean;
     }
-  | { type: 'denied'; request: MapboxRequestInfo; reason: DenyReason; status: number }
+  | { type: 'denied'; request: ReportedRequestInfo<Principal>; reason: DenyReason; status: number; durationMs: number }
   | {
       type: 'error';
-      request: MapboxRequestInfo | undefined;
+      request: ReportedRequestInfo<Principal>;
       error: unknown;
       status: number;
+      durationMs: number;
       /** Set once the allowlist was checked, as on `completed`. */
       rule?: string | null;
       allowlisted?: boolean;
     };
 
-export interface MapboxHandlerOptions<Principal> {
+export interface MapboxHandlerOptions<Principal = unknown> {
   /** Your real Mapbox token. Never leaves the server. */
   accessToken: string;
   /** Return the signed-in user (or `true`) to allow, falsy to answer 401. */

@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { describe, it } from 'node:test';
+import vm from 'node:vm';
 import { rules } from '../src/index.ts';
-import { compileRules } from '../src/rules.ts';
+import { compileRules, suggestRule } from '../src/rules.ts';
 import type { AuthorizedRequestInfo, RuleObject } from '../src/types.ts';
 import { timed } from './helpers.ts';
 
@@ -207,6 +208,219 @@ describe('rule helpers', () => {
         null,
         'one-result-geocoding',
       ],
+    );
+  });
+});
+
+const apiPaths = {
+  staticImages: '/styles/v1/mapbox/streets-v12/static/2.35,48.85,12/300x200',
+  staticImagesOverlay: '/styles/v1/mapbox/light-v11/static/pin-s+f00(2.35,48.85)/2.35,48.85,10/200x150@2x',
+  staticTiles: '/styles/v1/mapbox/streets-v12/tiles/256/1/0/0',
+  tilequery: '/v4/mapbox.mapbox-streets-v8/tilequery/2.35,48.85.json',
+  matrix: '/directions-matrix/v1/mapbox/driving/2.35,48.85;2.29,48.86',
+  isochrone: '/isochrone/v1/mapbox/walking/2.35,48.85',
+  mapMatching: '/matching/v5/mapbox/driving/2.35,48.85;2.351,48.851',
+  optimization: '/optimized-trips/v1/mapbox/driving/2.35,48.85;2.29,48.86',
+  directions: '/directions/v5/mapbox/driving-traffic/2.35%2C48.85%3B2.2945%2C48.8584.json',
+  autofill: '/autofill/v1/suggest/1%20Main%20St',
+  searchBoxSuggest: '/search/searchbox/v1/suggest',
+  searchBoxRetrieve: '/search/searchbox/v1/retrieve/dXJuOm1ieHBvaTpmMzRhMDkxOC1kZTRjLTQyNDktODkwNi00ODMxNmUxODMzMzY',
+  searchBoxCategory: '/search/searchbox/v1/category/cafe',
+  geocoding: "/geocoding/v5/mapbox.places/Mus%C3%A9e%20d'Orsay.json",
+};
+
+describe('per-request API helpers', () => {
+  it('allow exactly their own recorded endpoints, and mapRendering() allows none of them', async () => {
+    const helpers: [string, RuleObject][] = [
+      ['staticImages', rules.staticImages('mapbox/*')],
+      ['staticTiles', rules.staticTiles('mapbox/streets-v12')],
+      ['tilequery', rules.tilequery('mapbox.mapbox-streets-v8')],
+      ['matrix', rules.matrix()],
+      ['isochrone', rules.isochrone()],
+      ['mapMatching', rules.mapMatching()],
+      ['optimization', rules.optimization()],
+      ['directions', rules.directions()],
+      ['autofill', rules.autofill()],
+      ['searchBox', rules.searchBox()],
+      ['geocoding', rules.geocoding()],
+      ['mapRendering', rules.mapRendering()],
+    ];
+    const allowedBy = await Promise.all(
+      helpers.map(async ([name, rule]) => [name, await allowedPaths(rule, Object.values(apiPaths))] as const),
+    );
+    assert.deepEqual(Object.fromEntries(allowedBy), {
+      staticImages: [apiPaths.staticImages, apiPaths.staticImagesOverlay],
+      staticTiles: [apiPaths.staticTiles],
+      tilequery: [apiPaths.tilequery],
+      matrix: [apiPaths.matrix],
+      isochrone: [apiPaths.isochrone],
+      mapMatching: [apiPaths.mapMatching],
+      optimization: [apiPaths.optimization],
+      directions: [apiPaths.directions],
+      autofill: [apiPaths.autofill],
+      searchBox: [apiPaths.searchBoxSuggest, apiPaths.searchBoxRetrieve, apiPaths.searchBoxCategory],
+      geocoding: [apiPaths.geocoding],
+      mapRendering: [],
+    });
+  });
+
+  it('keeps staticImages from drawing a tileset of its own through addlayer', () => {
+    const rule = rules.staticImages('mapbox/streets-v12');
+    const layer = (source: unknown) =>
+      `addlayer=${encodeURIComponent(JSON.stringify({ id: 'x', type: 'symbol', source, 'source-layer': 'a' }))}`;
+    assert.deepEqual(
+      [
+        '',
+        layer('composite'),
+        layer({ type: 'vector', url: 'mapbox://acme.private' }),
+        'addLayer=%7B%7D',
+        'addlayer=nope',
+        `addlayer=${encodeURIComponent('{"source":{"type":"vector","url":"mapbox://acme.private"},"sour\\u0063e":"composite"}')}`,
+      ].map((query) => rule.when(info(apiPaths.staticImages, true, query))),
+      [true, true, false, false, false, false],
+    );
+  });
+
+  it('narrow by style, tileset and profile, and searchBox({ sessionOnly }) leaves out per-request endpoints', async () => {
+    assert.deepEqual(
+      await allowedPaths(rules.staticImages('mapbox/streets-v12'), [
+        apiPaths.staticImages,
+        apiPaths.staticImagesOverlay,
+        '/styles/v1/mapbox/streets-v12/draft/static/auto/1x1',
+        '/styles/v1/mapbox/streets-v12/static/path-5+f44(a%5Cb%5C%5Cc)/auto/500x300',
+        '/styles/v1/mapbox/streets-v12/static/url-https%3A%2F%2Fexample.com%2Fpin.png(1,2)/auto/500x300',
+      ]),
+      [
+        apiPaths.staticImages,
+        '/styles/v1/mapbox/streets-v12/static/path-5+f44(a%5Cb%5C%5Cc)/auto/500x300',
+        '/styles/v1/mapbox/streets-v12/static/url-https%3A%2F%2Fexample.com%2Fpin.png(1,2)/auto/500x300',
+      ],
+    );
+    assert.deepEqual(
+      await allowedPaths(rules.tilequery('mapbox.mapbox-streets-v8'), [
+        '/v4/mapbox.mapbox-streets-v8,mapbox.mapbox-terrain-v2/tilequery/1,2.json',
+        '/v4/mapbox.mapbox-streets-v8/1/2/3.vector.pbf',
+      ]),
+      [],
+    );
+    assert.deepEqual(await allowedPaths(rules.isochrone('driving'), [apiPaths.isochrone]), []);
+    assert.deepEqual(
+      await allowedPaths(rules.searchBox({ sessionOnly: true }), [
+        apiPaths.searchBoxSuggest,
+        apiPaths.searchBoxRetrieve,
+        apiPaths.searchBoxCategory,
+        '/search/searchbox/v1/forward',
+        '/search/searchbox/v1/reverse',
+      ]),
+      [apiPaths.searchBoxSuggest, apiPaths.searchBoxRetrieve],
+    );
+    assert.equal(rules.searchBox({ sessionOnly: true }).name, 'searchBox(sessionOnly)');
+    assert.throws(
+      () => rules.searchBox({ sessiononly: true } as never),
+      /rules\.searchBox\(\) has no option `sessiononly`/,
+    );
+  });
+
+  it('never let an encoded separator stand in for an id character', async () => {
+    const paths = [
+      '/v4/mapbox.satellite%2F1%2F2%2F3.json',
+      '/v4/mapbox.satellite%2C..%2Facme.secret.json',
+      '/styles/v1/mapbox/streets-v12%2Fstatic%2F0,0,1%2F1x1',
+      '/fonts/v1/acme%2Fx/Sans/0-255.pbf',
+      '/directions/v5/mapbox/driving%2F..%2Fx/1,2;3,4',
+    ];
+    assert.deepEqual(await allowedPaths(rules.mapRendering(), paths), []);
+    assert.deepEqual(await allowedPaths(rules.directions(), paths), []);
+  });
+
+  it('refuse tileset ids without an owner, which could never match', () => {
+    assert.throws(() => rules.tilesets('mapbox-streets-v8'), /tileset ids look like "owner\.tileset"/);
+    assert.throws(() => rules.tilequery('mapbox.a', 'streets'), /tileset ids look like "owner\.tileset"/);
+    assert.doesNotThrow(() => [rules.tilesets('*'), rules.tilesets('mapbox*'), rules.tilesets('mapbox.*')]);
+    assert.throws(() => rules.staticTiles(), /rules\.staticTiles\(\) needs at least one "owner\/styleId"/);
+  });
+
+  it('point at the arguments in the hint when a helper is passed uncalled', () => {
+    const hints: [unknown, string][] = [
+      [rules.staticImages, 'rules.staticImages(…)'],
+      [rules.tilequery, 'rules.tilequery(…)'],
+      [rules.isochrone, 'rules.isochrone()'],
+      [rules.autofill, 'rules.autofill()'],
+    ];
+    hints.forEach(([helper, call]) => {
+      assert.throws(() => compileRules([helper as never]), {
+        message: `mapbox-secure: \`allow[0]\` is ${call.split('(')[0]} itself; call it: ${call}`,
+      });
+    });
+  });
+});
+
+describe('suggestRule()', () => {
+  const evaluate = (call: string) => vm.runInNewContext(call, { rules }) as RuleObject;
+
+  it('names the narrowest helper for real requests', () => {
+    assert.deepEqual(
+      [
+        '/styles/v1/mapbox/standard/32wwqtroth2ib2rg0kqzvdrpp/iconset.pbf',
+        '/v4/mapbox.mapbox-streets-v8,mapbox.mapbox-terrain-v2,mapbox.mapbox-bathymetry-v2/3/5/3.vector.pbf',
+        '/fonts/v1/mapbox/DIN%20Pro%20Bold/0-255.pbf',
+        '/models/v1/mapbox/oak1-v4-lod3.glb',
+        ...Object.values(apiPaths),
+      ].map((path) => suggestRule(path)),
+      [
+        "rules.styles('mapbox/standard')",
+        "rules.tilesets('mapbox.mapbox-streets-v8', 'mapbox.mapbox-terrain-v2', 'mapbox.mapbox-bathymetry-v2')",
+        "rules.fonts('mapbox')",
+        "rules.models('mapbox')",
+        "rules.staticImages('mapbox/streets-v12')",
+        "rules.staticImages('mapbox/light-v11')",
+        "rules.staticTiles('mapbox/streets-v12')",
+        "rules.tilequery('mapbox.mapbox-streets-v8')",
+        "rules.matrix('driving')",
+        "rules.isochrone('walking')",
+        "rules.mapMatching('driving')",
+        "rules.optimization('driving')",
+        "rules.directions('driving-traffic')",
+        'rules.autofill()',
+        'rules.searchBox({ sessionOnly: true })',
+        'rules.searchBox({ sessionOnly: true })',
+        'rules.searchBox()',
+        'rules.geocoding()',
+      ],
+    );
+  });
+
+  it('suggests a call that allows the path, for every request GL JS made', async () => {
+    const paths = [...new Set([...Object.values(recorded).flat(), ...Object.values(apiPaths)])];
+    const outcomes = await Promise.all(
+      paths.map(async (path) => {
+        const call = suggestRule(path);
+        return [path, call !== undefined && (await evaluate(call).when?.(info(path))) === true] as const;
+      }),
+    );
+    assert.ok(outcomes.length > 50);
+    assert.deepEqual(
+      outcomes.filter(([, works]) => !works),
+      [],
+    );
+  });
+
+  it('returns undefined when no helper fits', () => {
+    assert.deepEqual(
+      [
+        '/map-sessions/v1',
+        '/tokens/v2/acme',
+        '/styles/v1/mapbox/streets-v12/draft/sprite.json',
+        "/v4/acme.it's.json",
+        '/geocoding/v5/mapbox.places-permanent/x.json',
+        '/events/v2',
+      ].filter((path) => suggestRule(path) !== undefined),
+      [],
+    );
+    assert.equal(
+      suggestRule('/geocoding/v5/mapbox.places/x.json', new URLSearchParams('permanent=true')),
+      undefined,
+      'rules.geocoding() refuses permanent geocoding, so it must not be suggested for it',
     );
   });
 });

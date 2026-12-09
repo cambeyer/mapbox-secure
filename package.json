@@ -1,6 +1,6 @@
 {
   "name": "mapbox-secure",
-  "version": "0.1.3",
+  "version": "0.2.0",
   "description": "Keep your Mapbox access token off the client. Serve Mapbox GL JS through your own authenticated, allowlisted endpoint, with optional short-lived per-user tokens.",
   "keywords": [
     "access-control",
@@ -34,6 +34,7 @@
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
+      "workerd": "./dist/index.js",
       "browser": "./dist/browser.js",
       "default": "./dist/index.js"
     },
@@ -56,7 +57,9 @@
     "README.md",
     "LICENSE"
   ],
-  "sideEffects": false,
+  "sideEffects": [
+    "./dist/browser.js"
+  ],
   "engines": {
     "node": ">=22.23.5"
   },

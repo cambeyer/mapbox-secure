@@ -4,9 +4,9 @@ import https from 'node:https';
 import type { Socket } from 'node:net';
 import { finished, PassThrough, type Readable } from 'node:stream';
 import { TLSSocket } from 'node:tls';
-import { endedEarly } from './shared.ts';
+import { attempt, callEach, endedEarly, getOrCreate, ignore, onAbort } from './shared.ts';
 
-interface UpstreamRequest {
+export interface UpstreamRequest {
   method: string;
   headers: Record<string, string>;
   signal: AbortSignal;
@@ -22,11 +22,17 @@ export interface UpstreamResponse {
 
 type Transport = (url: URL, request: UpstreamRequest) => Promise<UpstreamResponse>;
 
+interface Http2Settings {
+  healthCheckMs: number;
+  connectTimeoutMs: number;
+}
+
 interface PooledSession {
   session: ClientHttp2Session;
   socket?: Socket;
   active: number;
   resets: number;
+  received: number;
   established: boolean;
   retired: boolean;
   checking: boolean;
@@ -44,15 +50,16 @@ class StreamFailure extends Error {
   }
 }
 
-const sessionIdleMs = 60_000;
+const http1IdleMs = 60_000;
+const http2IdleMs = 230_000;
 const http1OnlyPinMs = 300_000;
 const streamWindowBytes = 1024 * 1024;
 const connectionWindowBytes = 32 * 1024 * 1024;
 const assumedStreamLimit = 100;
 const maximumStreamsPerSession = 128;
 const sessionMemoryMegabytes = (2 * streamWindowBytes * maximumStreamsPerSession) / (1024 * 1024);
-const idleSocketsPerOrigin = 1024;
 const resetsPerSession = 200;
+const standbyShare = 0.75;
 const refusedRetries = 3;
 const stalledHandshakePinMs = 60_000;
 const http1OnlyErrorCodes = ['ERR_HTTP2_ERROR', 'ERR_SSL_TLSV1_ALERT_NO_APPLICATION_PROTOCOL'];
@@ -82,46 +89,42 @@ const unreachableCause = (error: unknown) =>
       unreachableErrorCode.test(candidate.code),
   );
 
+const http2Unsupported = (error: unknown) =>
+  errorChain(error).some((candidate) => candidate.code === 'ERR_METHOD_NOT_IMPLEMENTED');
+
+const transports = new Map<string, Transport>();
+
 const plainSocketMessage =
   '`agent` gave an https request a connection without TLS, so it was not sent; use an https.Agent or a tunnelling agent such as HttpsProxyAgent';
 
-export const createHttp1Transport = (agent?: Agent): Transport => {
-  const options = { keepAlive: true, maxFreeSockets: idleSocketsPerOrigin, timeout: sessionIdleMs };
-  const agents = agent
-    ? { http: agent, https: agent }
-    : { http: new http.Agent(options), https: new https.Agent(options) };
+const http1Transport = (agents: { http: Agent; https: Agent }): Transport => {
   const send = (url: URL, { method, headers, signal }: UpstreamRequest): Promise<UpstreamResponse> =>
     new Promise((resolve, reject) => {
       const secure = url.protocol === 'https:';
-      const progress: { responded: boolean; failed: boolean; response?: http.IncomingMessage } = {
-        responded: false,
-        failed: false,
-      };
+      const progress: { failed: boolean; response?: http.IncomingMessage } = { failed: false };
       const outgoing = (secure ? https : http).request(
         url,
         { method, headers, signal, agent: secure ? agents.https : agents.http },
         (response) => {
-          progress.responded = true;
           progress.response = response;
           resolve({
             status: response.statusCode ?? 502,
             headers: response.headers,
-            body: response.on('error', () => undefined),
+            body: response.on('error', ignore),
             complete: () => response.complete && !progress.failed,
             cancel: () => response.destroy(),
           });
         },
       );
-      const abandon = () => {
+      const unlink = onAbort(signal, () => {
         outgoing.destroy();
         reject(signal.reason);
-      };
-      signal.addEventListener('abort', abandon, { once: true });
+      });
       outgoing
         .once('socket', (socket) => {
           if (secure && !(socket instanceof TLSSocket)) outgoing.destroy(new Error(plainSocketMessage));
         })
-        .once('close', () => signal.removeEventListener('abort', abandon))
+        .once('close', unlink)
         .on('error', (error: NodeJS.ErrnoException) => {
           if (progress.response) {
             if (progress.response.complete) return;
@@ -129,8 +132,8 @@ export const createHttp1Transport = (agent?: Agent): Transport => {
             progress.response.destroy(error);
             return;
           }
-          const stale =
-            outgoing.reusedSocket && !progress.responded && staleSocketErrorCodes.includes(error.code ?? '');
+          const code = error.code ?? '';
+          const stale = outgoing.reusedSocket && (staleSocketErrorCodes.includes(code) || code.startsWith('HPE_'));
           if (stale && !signal.aborted) return resolve(send(url, { method, headers, signal }));
           reject(error instanceof AggregateError ? (error.errors[0] ?? error) : error);
         })
@@ -138,6 +141,15 @@ export const createHttp1Transport = (agent?: Agent): Transport => {
         .end();
     });
   return send;
+};
+
+export const createHttp1Transport = (agent?: Agent): Transport => {
+  const options = { keepAlive: true, timeout: http1IdleMs };
+  return agent
+    ? http1Transport({ http: agent, https: agent })
+    : getOrCreate(transports, 'http1', () =>
+        http1Transport({ http: new http.Agent(options), https: new https.Agent(options) }),
+      );
 };
 
 export const afterPendingInput = (delayMs: number, callback: () => void, { keepAlive = false } = {}) => {
@@ -152,13 +164,7 @@ export const afterPendingInput = (delayMs: number, callback: () => void, { keepA
   };
 };
 
-export const createHttp2Transport = ({
-  healthCheckMs,
-  connectTimeoutMs,
-}: {
-  healthCheckMs: number;
-  connectTimeoutMs: number;
-}): Transport => {
+const http2Transport = ({ healthCheckMs, connectTimeoutMs }: Http2Settings): Transport => {
   const connectingGraceMs = Math.min(healthCheckMs, 1_000);
   const pools = new Map<string, PooledSession[]>();
   const streamLimits = new Map<string, number>();
@@ -198,11 +204,7 @@ export const createHttp2Transport = ({
     closeIfIdle(entry);
   };
 
-  const rescue = (entry: PooledSession) => {
-    entry.streams.forEach((save) => {
-      save();
-    });
-  };
+  const rescue = (entry: PooledSession) => callEach(entry.streams.values());
 
   const abandonSilent = (entry: PooledSession) => {
     const failure = new Error('Mapbox stopped answering on this HTTP/2 connection');
@@ -229,6 +231,7 @@ export const createHttp2Transport = ({
       }),
       active: 0,
       resets: 0,
+      received: 0,
       established: false,
       retired: false,
       checking: false,
@@ -265,7 +268,7 @@ export const createHttp2Transport = ({
         if (!entry.established && http1OnlyErrorCodes.includes(error.code ?? '')) pinHttp1(origin, http1OnlyPinMs);
       })
       .once('close', cancelConnectDeadline);
-    entry.session.setTimeout(sessionIdleMs, () => retire(entry));
+    entry.session.setTimeout(http2IdleMs, () => retire(entry));
     entry.socket = entry.session.socket
       .on('connectionAttempt', () => entry.session.unref())
       .prependListener('error', () => rescue(entry))
@@ -284,20 +287,29 @@ export const createHttp2Transport = ({
       maximumStreamsPerSession,
     );
 
+  const livePool = (origin: string) => (pools.get(origin) ?? []).filter(alive);
+
+  const roomy = (origin: string, entry: PooledSession, share: number) =>
+    entry.resets + entry.active < resetsPerSession * share && entry.active < capacity(origin, entry) * share;
+
+  const preferred = (best: PooledSession | undefined, entry: PooledSession) =>
+    best && (Number(entry.established) - Number(best.established) || best.active - entry.active) <= 0 ? best : entry;
+
+  const keepStandby = (origin: string) => {
+    const pool = livePool(origin);
+    if (pool.some((entry) => !entry.established || roomy(origin, entry, standbyShare))) return;
+    attempt(() => pools.set(origin, [...pool, open(origin)]), undefined);
+  };
+
   const acquire = (origin: string, avoid: PooledSession | undefined): PooledSession => {
-    const pool = (pools.get(origin) ?? []).filter(alive);
+    const pool = livePool(origin);
     const available = pool
-      .filter(
-        (entry) =>
-          entry !== avoid && entry.resets + entry.active < resetsPerSession && entry.active < capacity(origin, entry),
-      )
-      .reduce<PooledSession | undefined>(
-        (best, entry) => (best && best.active <= entry.active ? best : entry),
-        undefined,
-      );
+      .filter((entry) => entry !== avoid && roomy(origin, entry, 1))
+      .reduce<PooledSession | undefined>(preferred, undefined);
     const entry = available ?? open(origin);
     pools.set(origin, available ? pool : [...pool, entry]);
     entry.active += 1;
+    keepStandby(origin);
     return entry;
   };
 
@@ -312,10 +324,9 @@ export const createHttp2Transport = ({
     if (entry.checking || !entry.established || entry.session.closed || entry.session.destroyed) return;
     if (untilStale(entry) > 0) return;
     entry.checking = true;
-    const bytesRead = () => entry.session.socket?.bytesRead ?? 0;
-    const check: { answered: boolean; bytesReadWhenArmed: number; cancel?: () => void } = {
+    const check: { answered: boolean; receivedWhenArmed: number; cancel?: () => void } = {
       answered: false,
-      bytesReadWhenArmed: bytesRead(),
+      receivedWhenArmed: entry.received,
     };
     const settle = () => {
       check.answered = true;
@@ -325,8 +336,8 @@ export const createHttp2Transport = ({
     const arm = (): void => {
       check.cancel = afterPendingInput(healthCheckMs, () => {
         if (check.answered) return;
-        if (bytesRead() > check.bytesReadWhenArmed) {
-          check.bytesReadWhenArmed = bytesRead();
+        if (entry.received > check.receivedWhenArmed) {
+          check.receivedWhenArmed = entry.received;
           return arm();
         }
         abandonSilent(entry);
@@ -378,10 +389,11 @@ export const createHttp2Transport = ({
         const encodings = everyValue(rawHeaders, 'content-encoding');
         const responseHeaders =
           encodings.length > 1 ? { ...receivedHeaders, 'content-encoding': encodings.join(', ') } : receivedHeaders;
-        const body = new PassThrough({ highWaterMark: bodyBufferBytes }).on('error', () => undefined);
+        const body = new PassThrough({ highWaterMark: bodyBufferBytes }).on('error', ignore);
         const arrival = { last: performance.now() };
-        stream.on('data', () => {
+        stream.on('data', (chunk: Buffer) => {
           arrival.last = performance.now();
+          entry.received += chunk.length;
         });
         state.quietIsExpected = () =>
           stream.closed || body.writableNeedDrain || performance.now() - arrival.last < healthCheckMs;
@@ -402,7 +414,7 @@ export const createHttp2Transport = ({
                 ? 'Mapbox closed the connection mid-response'
                 : `HTTP/2 stream reset with code ${stream.rstCode}`,
             );
-          body.destroy(endedEarly({ cause }));
+          body.destroy(endedEarly(cause));
         });
         resolve({
           status: Number(responseHeaders[':status'] ?? 502),
@@ -429,7 +441,7 @@ export const createHttp2Transport = ({
           .once('end', () => {
             ending.whole = !stream.destroyed;
           })
-          .on('error', () => undefined)
+          .on('error', ignore)
           .once('response', (responseHeaders, _flags, rawHeaders?: string[]) =>
             onResponse(stream, responseHeaders, rawHeaders),
           )
@@ -450,7 +462,7 @@ export const createHttp2Transport = ({
       }
     });
 
-  const attempt = (
+  const send = (
     url: URL,
     request: UpstreamRequest,
     retried: boolean,
@@ -465,13 +477,17 @@ export const createHttp2Transport = ({
       if (request.signal.aborted) throw error;
       const cause = unreachableCause(error);
       if (cause) throw cause;
+      if (http2Unsupported(error)) pinHttp1(url.origin, Number.POSITIVE_INFINITY);
       if (!(error instanceof StreamFailure)) return fallback(url, request);
-      if (error.refused && refusals < refusedRetries) return attempt(url, request, retried, refusals + 1, tried.entry);
-      return retried || pinned(url.origin)
-        ? fallback(url, request)
-        : attempt(url, request, true, refusals, tried.entry);
+      if (error.refused && refusals < refusedRetries) return send(url, request, retried, refusals + 1, tried.entry);
+      return retried || pinned(url.origin) ? fallback(url, request) : send(url, request, true, refusals, tried.entry);
     });
   };
 
-  return (url, request) => (pinned(url.origin) ? fallback(url, request) : attempt(url, request, false, 0));
+  return (url, request) => (pinned(url.origin) ? fallback(url, request) : send(url, request, false, 0));
 };
+
+export const createHttp2Transport = (settings: Http2Settings): Transport =>
+  getOrCreate(transports, `http2 ${settings.healthCheckMs} ${settings.connectTimeoutMs}`, () =>
+    http2Transport(settings),
+  );

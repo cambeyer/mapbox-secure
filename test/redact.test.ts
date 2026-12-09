@@ -1,25 +1,16 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
-import { PassThrough, pipeline, Readable, Writable } from 'node:stream';
+import { pipeline, Readable, Writable } from 'node:stream';
 import { buffer, text } from 'node:stream/consumers';
 import { describe, it } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import zlib from 'node:zlib';
 import { createRedactor, TokenInBodyError, TrailingDataError, UnproductiveBodyError } from '../src/redact.ts';
-import { ignore, REAL_TOKEN, TOKEN_SEGMENTS, wait } from './helpers.ts';
+import { ignore, leaks, MASKED_TOKEN, REAL_TOKEN, randomFor, TOKEN_SEGMENTS, through, wait } from './helpers.ts';
 
 const redactor = createRedactor(REAL_TOKEN);
-const leaks = (output: Buffer | string) => TOKEN_SEGMENTS.some((segment) => output.includes(segment));
 const publicPrefix = REAL_TOKEN.indexOf(TOKEN_SEGMENTS[0] ?? '');
 const minimumVisible = 8;
-
-const random = (seed: number) => {
-  const state = { value: seed };
-  return (limit: number) => {
-    state.value = (state.value * 1_103_515_245 + 12_345) % 2_147_483_648;
-    return state.value % limit;
-  };
-};
 
 const encoders = {
   gzip: { encode: zlib.gzipSync, decoder: () => zlib.createUnzip() },
@@ -66,14 +57,7 @@ const gzipWithComment = (body: Buffer, comment: string) => {
 };
 
 const verifyChunks = (chunks: Buffer[], decoder: () => zlib.Unzip | zlib.BrotliDecompress, slowly = false) =>
-  new Promise<{ output: Buffer; error: Error | undefined }>((resolve) => {
-    const collected: Buffer[] = [];
-    const sink = new PassThrough();
-    sink.on('data', (chunk: Buffer) => collected.push(chunk));
-    pipeline(slowly ? trickle(chunks) : Readable.from(chunks), redactor.verify(decoder()), sink, (error) =>
-      resolve({ output: Buffer.concat(collected), error: error ?? undefined }),
-    );
-  });
+  through(redactor.verify(decoder()), slowly ? trickle(chunks) : chunks);
 
 describe('streaming redaction', () => {
   it('removes every encoding of the token wherever chunk boundaries fall, keeping the length', async () => {
@@ -116,17 +100,14 @@ describe('streaming redaction', () => {
 
   it('redacts header values in place', () => {
     const [prefix] = REAL_TOKEN.split('.');
-    const masked = REAL_TOKEN.split('.')
-      .map((segment) => (segment.length >= 8 ? 'x'.repeat(segment.length) : segment))
-      .join('.');
-    assert.equal(redactor.text(`<https://x?access_token=${REAL_TOKEN}>`), `<https://x?access_token=${masked}>`);
-    assert.ok(masked.startsWith(`${prefix}.`), 'redacted tokens still look like public tokens to GL JS');
+    assert.equal(redactor.text(`<https://x?access_token=${REAL_TOKEN}>`), `<https://x?access_token=${MASKED_TOKEN}>`);
+    assert.ok(MASKED_TOKEN.startsWith(`${prefix}.`), 'redacted tokens still look like public tokens to GL JS');
   });
 });
 
 describe('scan-only verification of compressed binary bodies', () => {
   it('passes clean bodies through byte-for-byte and aborts planted tokens before releasing them', async () => {
-    const next = random(42);
+    const next = randomFor(42).below;
     const trials = Array.from({ length: 90 }, (_unused, index) => index);
     const results = await Promise.all(
       trials.map(async (trial) => {
@@ -215,7 +196,7 @@ describe('scan-only verification of compressed binary bodies', () => {
   });
 
   it('catches the token when compressed data trickles in a few bytes at a time', async () => {
-    const next = random(9);
+    const next = randomFor(9).below;
     const results = await Promise.all(
       Array.from({ length: 24 }, async (_unused, trial) => {
         const encoding = (['gzip', 'deflate', 'br'] as const)[trial % 3] ?? 'gzip';
@@ -249,7 +230,7 @@ describe('scan-only verification of compressed binary bodies', () => {
         setTimeout(() => this.push(frame ?? null), 1);
       },
     });
-    const stalledBrowser = new Writable({ highWaterMark: 16_384, write: () => undefined });
+    const stalledBrowser = new Writable({ highWaterMark: 16_384, write: ignore });
     pipeline(source, redactor.verify(zlib.createUnzip()), stalledBrowser, ignore);
     const settled = async (previous: number): Promise<void> => {
       await wait(50);
@@ -261,7 +242,7 @@ describe('scan-only verification of compressed binary bodies', () => {
   });
 
   it('never stalls when a slow reader polls while small writes wait on backpressure', async () => {
-    const next = random(11);
+    const next = randomFor(11).below;
     const outcomes = await Promise.all(
       Array.from({ length: 12 }, async () => {
         const compressed = zlib.gzipSync(randomBytes(100_000 + next(150_000)));

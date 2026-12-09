@@ -1,6 +1,12 @@
 import type { Transform } from 'node:stream';
 import zlib, { type Zlib } from 'node:zlib';
-import { acceptsEncoding, isBinaryContentType, isJavaScriptContentType, responseHeaders } from './headers.ts';
+import {
+  acceptsEncoding,
+  headerList,
+  isBinaryContentType,
+  isJavaScriptContentType,
+  responseHeaders,
+} from './headers.ts';
 import { type ByteRange, narrowRange, sliceBody } from './range.ts';
 import { guardedDecoding, type Redactor } from './redact.ts';
 import { rewriteThreeDTileUrls } from './tilejson.ts';
@@ -28,10 +34,7 @@ const emptyGzipBody = zlib.gzipSync(Buffer.alloc(0));
 const createDecoder = (): Transform & Zlib => zlib.createUnzip({ chunkSize });
 
 const weakValidators = (ifNoneMatch: string | null) =>
-  (ifNoneMatch ?? '')
-    .split(',')
-    .map((validator) => validator.trim())
-    .flatMap((validator) => (validator.startsWith('W/') ? [validator.slice(2)] : []));
+  headerList(ifNoneMatch).flatMap((validator) => (validator.startsWith('W/') ? [validator.slice(2)] : []));
 
 const responseEncoderFor = (acceptEncoding: string | null) =>
   acceptsEncoding(acceptEncoding, 'br')
@@ -73,6 +76,7 @@ export const planResponse = (
   },
 ): ResponsePlan | string => {
   const { status, headers: upstreamHeaders } = upstream;
+  const quoted = (value: unknown) => `"${redactor.text(String(value))}"`;
   const encoding = String(upstreamHeaders['content-encoding'] ?? 'identity')
     .trim()
     .toLowerCase();
@@ -83,14 +87,14 @@ export const planResponse = (
   if (status === 401) return 'status 401: Mapbox refused the access token';
   const bodyless = status === 304;
   if (!bodyless && transferCoding !== undefined && transferCoding.trim().toLowerCase() !== 'chunked') {
-    return `transfer-encoding "${redactor.text(transferCoding)}"`;
+    return `transfer-encoding ${quoted(transferCoding)}`;
   }
   if (status >= 300 && status < 400 && status !== 304) return `redirect (${status})`;
   if (isJavaScriptContentType(upstreamHeaders['content-type'])) {
-    return `script content-type "${redactor.text(String(upstreamHeaders['content-type']))}"`;
+    return `script content-type ${quoted(upstreamHeaders['content-type'])}`;
   }
   if (!bodyless && encoding !== 'identity' && !gzipped) {
-    return `content-encoding "${redactor.text(String(upstreamHeaders['content-encoding']))}"`;
+    return `content-encoding ${quoted(upstreamHeaders['content-encoding'])}`;
   }
   const window =
     status === 206 && range && !gzipped

@@ -1,28 +1,11 @@
 import { createHandlers, type MapboxHandler } from './adapters.ts';
 import { createCore } from './handler.ts';
-import { normalizeBasePath } from './paths.ts';
-import { DEFAULT_BASE_PATH, optionsOf } from './shared.ts';
+import { resolveSettings } from './options.ts';
 import type { MapboxHandlerOptions } from './types.ts';
 
-const handlerOptionNames = [
-  'accessToken',
-  'authorize',
-  'allow',
-  'basePath',
-  'allowlistMode',
-  'requireSku',
-  'allowedFetchSites',
-  'upstream',
-  'referer',
-  'timeoutMs',
-  'http2',
-  'agent',
-  'onEvent',
-] as const;
-
 export const createMapboxHandler = <Principal>(options: MapboxHandlerOptions<Principal>): MapboxHandler => {
-  const settings = optionsOf(options, handlerOptionNames, 'createMapboxHandler()');
-  return createHandlers(createCore(settings), normalizeBasePath(settings.basePath ?? DEFAULT_BASE_PATH));
+  const settings = resolveSettings(options);
+  return createHandlers(createCore(settings), settings.basePath);
 };
 
 export type { HandlerExtras, MapboxHandler, NodeMiddleware } from './adapters.ts';
@@ -49,5 +32,6 @@ export type {
   MapboxEvent,
   MapboxHandlerOptions,
   MapboxRequestInfo,
+  ReportedRequestInfo,
   RuleObject,
 } from './types.ts';

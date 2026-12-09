@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import net from 'node:net';
 import tls from 'node:tls';
 import zlib from 'node:zlib';
-import { listenOn } from '../net.ts';
+import { ignore, listenOn } from '../net.ts';
 
 export type RawServerOptions =
   | {
@@ -183,7 +183,7 @@ export const startRawHttp2Server = async (options: RawServerOptions) => {
     };
     sockets.add(socket);
     socket
-      .on('error', () => undefined)
+      .on('error', ignore)
       .on('close', () => sockets.delete(socket))
       .on('data', (data: Buffer) => {
         state.buffer = Buffer.concat([state.buffer, data]);

@@ -1,25 +1,18 @@
 import { Transform } from 'node:stream';
-import { withoutParameters } from './shared.ts';
+import { asSearch, attempt, withoutParameters } from './shared.ts';
 
 const maximumHeldBytes = 1024 * 1024;
 const stringLiteral = /"(?:[^"\\]|\\.)*"/g;
 const absoluteThreeDTiles = /^"https?:\/\/[a-z\d.-]*\.mapbox\.(?:com|cn)\/3dtiles\/v1\/([^"?\s]*)(?:\?([^"\s]*))?"$/i;
 
-export const isTileJsonPath = (path: string): boolean => /^\/v4\/[^/]+\.json$/i.test(path);
+const mapboxUrl = (_match: string, path: string, query: string | undefined) =>
+  `"mapbox://3dtiles/${path}${asSearch(withoutParameters(query ?? '', ['access_token']))}"`;
 
-const mapboxUrl = (_match: string, path: string, query: string | undefined) => {
-  const kept = withoutParameters(query ?? '', ['access_token']);
-  return `"mapbox://3dtiles/${path}${kept ? `?${kept}` : ''}"`;
-};
-
-const isJson = (text: string) => {
-  try {
+const isJson = (text: string) =>
+  attempt(() => {
     JSON.parse(text);
     return true;
-  } catch {
-    return false;
-  }
-};
+  }, false);
 
 const rewritten = (text: string) =>
   isJson(text) ? text.replace(stringLiteral, (literal) => literal.replace(absoluteThreeDTiles, mapboxUrl)) : text;

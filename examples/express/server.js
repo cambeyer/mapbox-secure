@@ -2,7 +2,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import express from 'express';
-import { createClientTokens, createMapboxHandler, mapboxGlAssets, rules } from 'mapbox-secure';
+import { createClientTokens, createMapboxHandler, rules } from 'mapbox-secure';
 
 const accessToken = process.env.MAPBOX_ACCESS_TOKEN;
 if (!accessToken) {
@@ -62,7 +62,6 @@ app.get('/api/mapbox-token', (request, response) => {
   else response.status(401).json({ message: 'Sign in first' });
 });
 app.use('/mapbox', mapbox.middleware);
-app.use('/mapbox-gl-js', mapboxGlAssets().middleware);
 app.use('/vendor/mapbox-gl', express.static(path.dirname(require.resolve('mapbox-gl/dist/mapbox-gl.js'))));
 app.use(
   '/vendor/mapbox-secure',

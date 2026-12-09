@@ -1,17 +1,18 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { constants, type Http2ServerRequest, type Http2ServerResponse } from 'node:http2';
 import { finished, Readable, type Writable } from 'node:stream';
-import { type CoreHandler, type CoreRequest, type CoreResponse, internalError, jsonResponse } from './handler.ts';
-import { nodeHeadersToWeb } from './headers.ts';
-import { stripBasePath } from './paths.ts';
-import { endedEarly, invalid, optionsOf, trimTrailingSlashes } from './shared.ts';
+import { headerList, nodeHeadersToWeb } from './headers.ts';
+import { isMapSessionPath, pathOf, stripBasePath } from './paths.ts';
+import { type CoreHandler, type CoreRequest, type CoreResponse, internalError, jsonResponse } from './respond.ts';
+import { suggestRule } from './rules.ts';
+import { endedEarly, ignore, onAbort, optional, optionsOf, trimTrailingSlashes, warnOnce } from './shared.ts';
 
 export interface HandlerExtras {
   /** Exposed to hooks as `request.context`. Defaults to the Node request or web `Request`. */
   context?: unknown;
   /** Exposed as `request.ip`. Defaults to Express `req.ip`, then the socket address (none for `handleRequest`). */
   ip?: string | undefined;
-  /** Send bodies uncompressed, for hosts that drop `Content-Encoding` (Next.js route handlers). Default `false`. */
+  /** Send bodies uncompressed, for hosts that drop `Content-Encoding`. Default `true` in Next.js `handleRequest`, else `false`. */
   uncompressed?: boolean | undefined;
 }
 
@@ -37,8 +38,53 @@ export interface MapboxHandler {
 
 type ExpressRequest = NodeRequest & { baseUrl?: unknown; originalUrl?: unknown; ip?: unknown };
 
-const notMounted = (basePath: string) =>
-  jsonResponse(404, `Not found: this mapbox-secure handler serves paths under "${basePath || '/'}"`);
+interface WorkersResponseInit extends ResponseInit {
+  encodeBody: 'manual';
+}
+
+const quoted = (path: string) => `"${path || '/'}"`;
+
+const deepestMount = 8;
+
+const isMapboxPath = (path: string) => isMapSessionPath(path) || suggestRule(path) !== undefined;
+
+const mountMismatch = (received: string, basePath: string) => {
+  const path = trimTrailingSlashes(received);
+  const start = [...path.matchAll(/\//g)]
+    .slice(0, deepestMount)
+    .map(({ index }) => index)
+    .find((index) => isMapboxPath(path.slice(index)));
+  if (start === undefined) return null;
+  const segments = path.slice(start + 1).split('/');
+  const root = `/${segments.slice(0, segments.findIndex((segment) => /^v\d+$/.test(segment)) + 1).join('/')}`;
+  return {
+    received: `received "${path.slice(0, start)}${root}/…", but basePath is ${quoted(basePath)}`,
+    fix: `set basePath: ${quoted(path.slice(0, start))}`,
+  };
+};
+
+interface Mount {
+  basePath: string;
+  mismatch: (path: string) => ReturnType<typeof mountMismatch>;
+}
+
+const notMounted = (path: string, { basePath, mismatch }: Mount) => {
+  const found = mismatch(path);
+  if (found) warnOnce('MAPBOX_SECURE_MOUNT', `answered 404: ${found.received}; ${found.fix}`, 'mount 404');
+  return jsonResponse(
+    404,
+    found
+      ? `Not found: ${found.received}; ${found.fix}`
+      : `Not found: this mapbox-secure handler serves paths under ${quoted(basePath)}`,
+  );
+};
+
+const underNextJs = () => Boolean(globalThis.process?.env.NEXT_RUNTIME);
+
+const webResponse = (body: BodyInit | null, status: number, headers: Headers) => {
+  const init: WorkersResponseInit = { status, headers, encodeBody: 'manual' };
+  return new Response(body, init);
+};
 
 const mountPath = (request: ExpressRequest, url: string): string => {
   if (typeof request.baseUrl === 'string') return request.baseUrl;
@@ -53,6 +99,9 @@ const originForm = (target: string) => {
   return authority === undefined ? target : target.slice(authority.length) || '/';
 };
 
+const receivedPath = (request: ExpressRequest) =>
+  pathOf(originForm(typeof request.originalUrl === 'string' ? request.originalUrl : (request.url ?? '/')));
+
 const nodeTarget = (request: ExpressRequest, basePath: string): string | null => {
   const url = originForm(request.url ?? '/');
   const mountTookWholePath = basePath !== '' && /^\/(?:\?|$)/.test(url) && typeof request.originalUrl === 'string';
@@ -65,10 +114,7 @@ const nodeTarget = (request: ExpressRequest, basePath: string): string | null =>
 };
 
 const mergedVary = (existing: unknown, added: string | undefined) => {
-  const names = [String(existing ?? ''), added ?? '']
-    .flatMap((value) => value.split(','))
-    .map((name) => name.trim())
-    .filter(Boolean);
+  const names = [existing, added].flatMap(headerList).filter(Boolean);
   return [...new Map(names.map((name) => [name.toLowerCase(), name])).values()].join(', ');
 };
 
@@ -106,11 +152,9 @@ const send = (request: NodeRequest, response: ResponseTarget, result: CoreRespon
 
 const extrasOf = (given: HandlerExtras | null | undefined, caller: string, onInvalid: () => void) => {
   try {
-    const extras = optionsOf(given, ['context', 'ip', 'uncompressed'], caller);
-    if (extras.uncompressed !== undefined && typeof extras.uncompressed !== 'boolean') {
-      invalid(`${caller} \`uncompressed\` must be true or false`);
-    }
-    if (extras.ip !== undefined && typeof extras.ip !== 'string') invalid(`${caller} \`ip\` must be a string`);
+    const extras = optionsOf(given, { context: true, ip: true, uncompressed: true }, caller);
+    optional(extras.uncompressed, 'boolean', `${caller} \`uncompressed\``);
+    optional(extras.ip, 'string', `${caller} \`ip\``);
     return extras;
   } catch (error) {
     onInvalid();
@@ -120,14 +164,15 @@ const extrasOf = (given: HandlerExtras | null | undefined, caller: string, onInv
 
 const answer = (
   core: CoreHandler,
-  basePath: string,
+  mount: Mount,
   target: string | null,
   extras: HandlerExtras,
   request: NodeRequest | Request,
   details: Omit<CoreRequest, 'target' | 'context' | 'uncompressed'>,
+  path: () => string,
 ) =>
   target === null
-    ? notMounted(basePath)
+    ? notMounted(path(), mount)
     : core({
         ...details,
         target,
@@ -137,7 +182,7 @@ const answer = (
 
 const handleNode = async (
   core: CoreHandler,
-  basePath: string,
+  mount: Mount,
   request: ExpressRequest,
   response: ResponseTarget,
   given: HandlerExtras | null | undefined,
@@ -145,7 +190,7 @@ const handleNode = async (
 ): Promise<void> => {
   const extras = extrasOf(given, 'handleNode()', () => send(request, response, internalError(), false));
   try {
-    const target = nodeTarget(request, basePath);
+    const target = nodeTarget(request, mount.basePath);
     if (target === null && next) return next();
     if (response.headersSent) return;
     const abort = new AbortController();
@@ -154,14 +199,22 @@ const handleNode = async (
       if (!answered.byUs || !response.writableEnded) abort.abort();
     });
     if (response.destroyed || request.socket?.destroyed) abort.abort();
-    const result = await answer(core, basePath, target, extras, request, {
-      method: request.method ?? 'GET',
-      headers: nodeHeadersToWeb(request.headers),
-      ip: extras.ip ?? (typeof request.ip === 'string' ? request.ip : request.socket?.remoteAddress),
-      signal: abort.signal,
-      queuedForBrowser: () => response.writableLength,
-      answeredElsewhere: () => response.headersSent,
-    });
+    const result = await answer(
+      core,
+      mount,
+      target,
+      extras,
+      request,
+      {
+        method: request.method ?? 'GET',
+        headers: nodeHeadersToWeb(request.headers),
+        ip: extras.ip ?? (typeof request.ip === 'string' ? request.ip : request.socket?.remoteAddress),
+        signal: abort.signal,
+        queuedForBrowser: () => response.writableLength,
+        answeredElsewhere: () => response.headersSent,
+      },
+      () => receivedPath(request),
+    );
     answered.byUs = !abort.signal.aborted && !response.headersSent;
     send(request, response, result, abort.signal.aborted);
   } catch {
@@ -170,15 +223,15 @@ const handleNode = async (
 };
 
 const toWebStream = (body: Readable, abort: AbortController): ReadableStream<Uint8Array> => {
-  const chunks = body[Symbol.asyncIterator]();
+  const chunks: AsyncIterator<Buffer, undefined> = body[Symbol.asyncIterator]();
   return new ReadableStream<Uint8Array>(
     {
       pull: async (controller) => {
-        const { value, done } = await chunks
+        const next = await chunks
           .next()
           .catch((error: Error) => Promise.reject(abort.signal.aborted ? abort.signal.reason : outward(error)));
-        if (done) controller.close();
-        else controller.enqueue(value as Buffer);
+        if (next.done) controller.close();
+        else controller.enqueue(next.value);
       },
       cancel: async (reason) => {
         abort.abort(reason);
@@ -191,32 +244,52 @@ const toWebStream = (body: Readable, abort: AbortController): ReadableStream<Uin
 
 const handleRequest = async (
   core: CoreHandler,
-  basePath: string,
+  mount: Mount,
   request: Request,
   given: HandlerExtras | null | undefined,
 ): Promise<Response> => {
-  const extras = extrasOf(given, 'handleRequest()', () => undefined);
+  const extras = extrasOf(given, 'handleRequest()', ignore);
+  const { uncompressed = underNextJs() } = extras;
   const url = new URL(request.url);
-  const target = stripBasePath(`${url.pathname}${url.search}`, basePath);
+  const target = stripBasePath(`${url.pathname}${url.search}`, mount.basePath);
   const abort = new AbortController();
-  const onAbort = () => abort.abort(request.signal.reason);
-  if (request.signal.aborted) onAbort();
-  else request.signal.addEventListener('abort', onAbort, { once: true });
-  const { status, headers, body } = await answer(core, basePath, target, extras, request, {
-    method: request.method,
-    headers: request.headers,
-    ip: extras.ip,
-    signal: abort.signal,
-  });
-  if (body instanceof Readable) return new Response(toWebStream(body, abort), { status, headers });
-  request.signal.removeEventListener('abort', onAbort);
-  return new Response(body === null || request.method === 'HEAD' ? null : new Uint8Array(body), { status, headers });
+  const release = onAbort(request.signal, () => abort.abort(request.signal.reason));
+  const { status, headers, body } = await answer(
+    core,
+    mount,
+    target,
+    { ...extras, uncompressed },
+    request,
+    { method: request.method, headers: request.headers, ip: extras.ip, signal: abort.signal },
+    () => url.pathname,
+  );
+  if (body instanceof Readable) {
+    finished(body, release);
+    return webResponse(toWebStream(body, abort), status, headers);
+  }
+  release();
+  return webResponse(body === null || request.method === 'HEAD' ? null : new Uint8Array(body), status, headers);
 };
 
-export const createHandlers = (core: CoreHandler, basePath: string): MapboxHandler => ({
-  middleware: (request, response, next) => {
-    handleNode(core, basePath, request, response, {}, next).catch(() => response.destroy());
-  },
-  handleNode: (request, response, extras) => handleNode(core, basePath, request, response, extras),
-  handleRequest: (request, extras) => handleRequest(core, basePath, request, extras),
-});
+export const createHandlers = (core: CoreHandler, basePath: string, diagnoses = true): MapboxHandler => {
+  const mount: Mount = { basePath, mismatch: (path) => (diagnoses ? mountMismatch(path, basePath) : null) };
+  const passOn = (request: NodeRequest, next: (error?: unknown) => void) => {
+    const mismatch = mount.mismatch(receivedPath(request));
+    if (mismatch) {
+      warnOnce(
+        'MAPBOX_SECURE_MOUNT',
+        `passed a request on to next(): ${mismatch.received}; if it was meant for Mapbox, ${mismatch.fix}`,
+      );
+    }
+    next();
+  };
+  return {
+    middleware: (request, response, next) => {
+      handleNode(core, mount, request, response, {}, next && (() => passOn(request, next))).catch(() =>
+        response.destroy(),
+      );
+    },
+    handleNode: (request, response, extras) => handleNode(core, mount, request, response, extras),
+    handleRequest: (request, extras) => handleRequest(core, mount, request, extras),
+  };
+};

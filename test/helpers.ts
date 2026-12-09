@@ -1,5 +1,8 @@
+import assert from 'node:assert/strict';
 import http, { type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from 'node:http';
 import net from 'node:net';
+import { pipeline, type Transform, Writable } from 'node:stream';
+import { buffer } from 'node:stream/consumers';
 import { after, before, beforeEach, type TestContext } from 'node:test';
 import zlib from 'node:zlib';
 import { createMapboxHandler, type MapboxEvent, type MapboxHandlerOptions, rules } from '../src/index.ts';
@@ -9,6 +12,9 @@ export { closeServer, ignore, listenOn, wait };
 
 export const REAL_TOKEN = 'pk.eyJ1IjoicmVhbC1hY2NvdW50IiwiYSI6InJlYWwtdG9rZW4ifQ.REALsecretSIGNATURE_123-xyz';
 export const TOKEN_SEGMENTS = REAL_TOKEN.split('.').filter((segment) => segment.length >= 8);
+export const MASKED_TOKEN = REAL_TOKEN.split('.')
+  .map((segment) => (segment.length >= 8 ? 'x'.repeat(segment.length) : segment))
+  .join('.');
 export const TILE_BYTES = Buffer.from([0x1a, 0x05, 0x0a, 0x03, 0x72, 0x6f, 0x61, 0x64, 0x00, 0xff, 0x10, 0x20]);
 
 export interface RecordedRequest {
@@ -21,12 +27,26 @@ export interface RecordedRequest {
 
 export type MockHandler = (request: IncomingMessage, response: ServerResponse, url: URL) => boolean;
 
+export type MockResponder = (request: IncomingMessage, response: ServerResponse, url: URL) => void;
+
 export interface MockMapbox {
   url: string;
   requests: RecordedRequest[];
   connections: () => number;
   use: (handler: MockHandler | undefined) => void;
+  on: (matches: RegExp | ((request: IncomingMessage, url: URL) => boolean), respond: MockResponder) => void;
   close: () => Promise<void>;
+}
+
+export interface MockResponse {
+  writeHead(status: number, headers: Record<string, string>): unknown;
+  write(chunk: Buffer, callback?: () => void): unknown;
+  end(): unknown;
+  end(chunk: Buffer): unknown;
+  on(event: 'close', listener: () => void): unknown;
+  destroy(error?: Error): unknown;
+  readonly destroyed: boolean;
+  readonly writableEnded: boolean;
 }
 
 export interface Server {
@@ -116,7 +136,7 @@ const defaultRoutes: MockHandler = (request, response, url) => {
 
 export const startMockMapbox = async (context?: TestContext): Promise<MockMapbox> => {
   const requests: RecordedRequest[] = [];
-  const handlers: { custom?: MockHandler | undefined } = {};
+  const routes: MockHandler[] = [];
   const counters = { connections: 0 };
   const httpServer = http.createServer((request, response) => {
     const url = new URL(request.url ?? '/', 'http://mock');
@@ -127,7 +147,7 @@ export const startMockMapbox = async (context?: TestContext): Promise<MockMapbox
       query: url.searchParams,
       headers: request.headers,
     });
-    if (!handlers.custom?.(request, response, url)) defaultRoutes(request, response, url);
+    if (!routes.some((route) => route(request, response, url))) defaultRoutes(request, response, url);
   });
   httpServer.on('connection', () => {
     counters.connections += 1;
@@ -139,14 +159,21 @@ export const startMockMapbox = async (context?: TestContext): Promise<MockMapbox
     connections: () => counters.connections,
     requests,
     use: (handler) => {
-      handlers.custom = handler;
+      routes.splice(0, routes.length, ...(handler ? [handler] : []));
+    },
+    on: (matches, respond) => {
+      routes.push((request, response, url) => {
+        const applies = matches instanceof RegExp ? matches.test(url.pathname) : matches(request, url);
+        if (applies) respond(request, response, url);
+        return applies;
+      });
     },
   };
 };
 
 export const useMockMapbox = () => {
   const state: { mock?: MockMapbox } = {};
-  const mock = () => state.mock as MockMapbox;
+  const mock = () => state.mock ?? assert.fail('the mock Mapbox has not started');
   before(async () => {
     state.mock = await startMockMapbox();
   });
@@ -193,10 +220,29 @@ export interface RawResponse {
   text: string;
 }
 
-const decoders: Record<string, (buffer: Buffer) => Buffer> = {
-  gzip: zlib.gunzipSync,
-  br: zlib.brotliDecompressSync,
-  deflate: zlib.inflateSync,
+export const leaks = (data: Buffer | string) => TOKEN_SEGMENTS.some((segment) => data.includes(segment));
+
+export const through = (transform: Transform, source: Iterable<Buffer> | AsyncIterable<Buffer>) =>
+  new Promise<{ output: Buffer; error: Error | undefined }>((resolve) => {
+    const output: Buffer[] = [];
+    const sink = new Writable({
+      write(chunk: Buffer, _encoding, callback) {
+        output.push(chunk);
+        callback();
+      },
+    });
+    pipeline(source, transform, sink, (error) => resolve({ output: Buffer.concat(output), error: error ?? undefined }));
+  });
+
+const decoders: Record<string, () => Transform> = {
+  gzip: zlib.createGunzip,
+  br: zlib.createBrotliDecompress,
+  deflate: zlib.createInflate,
+};
+
+export const decodeBody = async (raw: Buffer, encoding: string | undefined) => {
+  const decoder = decoders[encoding ?? ''];
+  return decoder && raw.length > 0 ? (await through(decoder(), [raw])).output : raw;
 };
 
 export const request = (
@@ -204,32 +250,49 @@ export const request = (
   { method = 'GET', headers = {} }: { method?: string; headers?: Record<string, string> } = {},
 ): Promise<RawResponse> => {
   const { origin, hostname, port } = new URL(url);
-  return new Promise((resolve, reject) => {
+  return new Promise<IncomingMessage>((resolve, reject) => {
     http
-      .request({ hostname, port, path: url.slice(origin.length) || '/', method, headers }, (response) => {
-        const chunks: Buffer[] = [];
-        response.on('data', (chunk: Buffer) => chunks.push(chunk));
-        response.on('end', () => {
-          const raw = Buffer.concat(chunks);
-          const decode = decoders[String(response.headers['content-encoding'])];
-          const body = decode && raw.length > 0 ? decode(raw) : raw;
-          resolve({
-            status: response.statusCode ?? 0,
-            headers: response.headers,
-            raw,
-            body,
-            text: body.toString('utf8'),
-          });
-        });
-        response.on('error', reject);
-      })
+      .request({ hostname, port, path: url.slice(origin.length) || '/', method, headers }, resolve)
       .on('error', reject)
       .end();
+  }).then(async (response) => {
+    const raw = await buffer(response);
+    const body = await decodeBody(raw, response.headers['content-encoding']);
+    return { status: response.statusCode ?? 0, headers: response.headers, raw, body, text: body.toString('utf8') };
   });
 };
 
+export const captureWarnings = (context: TestContext, code?: string) => {
+  const warnings: (Error & { code?: string })[] = [];
+  const listener = (warning: Error & { code?: string }) => {
+    if (code === undefined || warning.code === code) warnings.push(warning);
+  };
+  process.on('warning', listener);
+  context.after(() => process.off('warning', listener));
+  return warnings;
+};
+
+export const useEnvironment = (context: TestContext, name: string) => {
+  const assign = (value: string | undefined) => {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  };
+  const previous = process.env[name];
+  context.after(() => assign(previous));
+  return assign;
+};
+
 export const cancelledStages = (events: MapboxEvent<unknown>[]) =>
-  events.map((event) => event.type === 'cancelled' && event.stage);
+  events.map((event) => (event.type === 'cancelled' ? event.stage : event.type));
+
+export const onHeaderRead = (request: Request, listener: () => void) => {
+  const read = request.headers.get.bind(request.headers);
+  request.headers.get = (name) => {
+    listener();
+    return read(name);
+  };
+  return request;
+};
 
 export const appRequest = (path: string, init?: RequestInit) => new Request(`https://app.example.com${path}`, init);
 
@@ -238,9 +301,9 @@ export const sku = (index = 0) => `101abcdefgh${String(index).padStart(2, '0')}`
 export const tile = (index = 1, column = index) =>
   `/mapbox/v4/mapbox.mapbox-streets-v8/1/${column}/0.vector.pbf?sku=${sku(index)}`;
 
-export const until = async (predicate: () => boolean, timeoutMs = 3000, started = Date.now()): Promise<void> => {
+export const until = async (predicate: () => boolean, timeoutMs = 3000, started = performance.now()): Promise<void> => {
   if (predicate()) return;
-  if (Date.now() - started > timeoutMs) throw new Error('until(): timed out');
+  if (performance.now() - started > timeoutMs) throw new Error('until(): timed out');
   await wait(5);
   return until(predicate, timeoutMs, started);
 };
@@ -256,3 +319,25 @@ export const sequence = <Item, Result>(items: Item[], operation: (item: Item) =>
     async (previous, item) => [...(await previous), await operation(item)],
     Promise.resolve([]),
   );
+
+const xorshift = (value: number) => {
+  const first = value ^ (value << 13);
+  const second = first ^ (first >>> 17);
+  return (second ^ (second << 5)) >>> 0;
+};
+
+export const randomFor = (index: number, seed = 1) => {
+  const state = { value: xorshift((seed + Math.imul(index + 1, 0x9e3779b9)) >>> 0) || 1 };
+  const below = (limit: number) => {
+    state.value = xorshift(state.value);
+    return Math.floor((state.value / 2 ** 32) * limit);
+  };
+  return {
+    below,
+    between: (low: number, high: number) => low + below(high - low),
+    pick: <Item>(items: readonly Item[]) => items[below(items.length)] as Item,
+    chance: (probability: number) => below(1_000) < probability * 1_000,
+  };
+};
+
+export type Random = ReturnType<typeof randomFor>;

@@ -2,6 +2,7 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import express from 'express';
 import { type Browser, chromium } from 'playwright-core';
+import { ignore } from './net.ts';
 
 declare global {
   interface Window {
@@ -66,13 +67,10 @@ export const openMap = async (browser: Browser, url: string, secret: string, sig
     if (outgoing.url().includes(secret)) observed.leaks.push(outgoing.url());
   });
   page.on('response', (incoming) =>
-    incoming.body().then(
-      (body) => {
-        if (body.includes(secret) || JSON.stringify(incoming.headers()).includes(secret))
-          observed.leaks.push(incoming.url());
-      },
-      () => undefined,
-    ),
+    incoming.body().then((body) => {
+      if (body.includes(secret) || JSON.stringify(incoming.headers()).includes(secret))
+        observed.leaks.push(incoming.url());
+    }, ignore),
   );
   if (signInUrl) await page.goto(signInUrl);
   await page.goto(url);

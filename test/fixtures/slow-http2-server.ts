@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import http2 from 'node:http2';
 import { parentPort, workerData } from 'node:worker_threads';
-import { listenOn } from '../net.ts';
+import { ignore, listenOn } from '../net.ts';
 
 export type SlowServerMessage = { type: 'listening'; port: number } | { type: 'stream' };
 
@@ -16,7 +16,7 @@ const server = (tls ? http2.createSecureServer(credentials()) : http2.createServ
   'stream',
   (stream: http2.ServerHttp2Stream) => {
     report({ type: 'stream' });
-    stream.on('error', () => undefined);
+    stream.on('error', ignore);
     setTimeout(() => {
       stream.respond({ ':status': 200, 'content-type': 'application/octet-stream' });
       stream.end('ok');

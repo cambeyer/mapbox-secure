@@ -1,5 +1,5 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
-import { invalid, optionsOf } from './shared.ts';
+import { attempt, invalid, isFiniteNumber, isObject, optionsOf, propertyOf } from './shared.ts';
 
 export interface ClientTokenClaims {
   sub: string;
@@ -20,14 +20,17 @@ export interface IssuedClientToken {
 export interface ClientTokensOptions {
   /** HMAC secret(s), 32+ characters. The first signs; all verify (for rotation). Not your Mapbox token. */
   secret: string | readonly string[];
-  /** Default 900 (15 minutes). At least 10. */
+  /** Default 900 (15 minutes). From 10 to 86400 (a day). */
   ttlSeconds?: number | undefined;
   /** Default 30. */
   clockSkewSeconds?: number | undefined;
 }
 
 export interface ClientTokens {
-  issue: (claims: ClientTokenClaims, options?: { ttlSeconds?: number | undefined }) => IssuedClientToken;
+  issue: <Claims extends { sub: string }>(
+    claims: Claims,
+    options?: { ttlSeconds?: number | undefined },
+  ) => IssuedClientToken;
   verify: (token: string | null | undefined) => VerifiedClientToken | null;
 }
 
@@ -37,27 +40,21 @@ const maximumIssuedLength = 2048;
 
 const sign = (secret: string, data: string) => createHmac('sha256', secret).update(data).digest();
 
-const isFiniteNumber = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value);
-
 const minimumLifetimeSeconds = 10;
-const lifetimeMessage = `\`ttlSeconds\` must be a number of seconds, ${minimumLifetimeSeconds} or more`;
-const validLifetime = (value: unknown) => isFiniteNumber(value) && value >= minimumLifetimeSeconds;
+const maximumLifetimeSeconds = 86_400;
+const lifetimeMessage = `\`ttlSeconds\` must be a number of seconds from ${minimumLifetimeSeconds} to ${maximumLifetimeSeconds} (a day)`;
+const validLifetime = (value: unknown): number =>
+  isFiniteNumber(value) && value >= minimumLifetimeSeconds && value <= maximumLifetimeSeconds
+    ? value
+    : invalid(lifetimeMessage);
 
-const serialized = (claims: Record<string, unknown>) => {
-  try {
-    return JSON.stringify(claims);
-  } catch {
-    return invalid('tokens.issue() claims must be JSON values (no BigInt or circular references)');
-  }
-};
+const serialized = (claims: object) =>
+  attempt(() => JSON.stringify(claims), undefined) ??
+  invalid('tokens.issue() claims must be JSON values (no BigInt or circular references)');
 
-const parseClaims = (payload: string): Record<string, unknown> | null => {
-  try {
-    const claims: unknown = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
-    return typeof claims === 'object' && claims !== null ? (claims as Record<string, unknown>) : null;
-  } catch {
-    return null;
-  }
+const parseClaims = (payload: string) => {
+  const claims: unknown = attempt(() => JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')), null);
+  return isObject(claims) ? claims : null;
 };
 
 export const createClientTokens = (options: ClientTokensOptions): ClientTokens => {
@@ -69,7 +66,7 @@ export const createClientTokens = (options: ClientTokensOptions): ClientTokens =
     clockSkewSeconds = 30,
   } = optionsOf(
     options ?? invalid(weakSecretMessage),
-    ['secret', 'ttlSeconds', 'clockSkewSeconds'],
+    { secret: true, ttlSeconds: true, clockSkewSeconds: true },
     'createClientTokens()',
   );
   const secrets: readonly string[] =
@@ -79,24 +76,25 @@ export const createClientTokens = (options: ClientTokensOptions): ClientTokens =
   if (secrets.some((candidate) => /^[pst]k\.[\w-]+\.[\w-]+$/.test(candidate))) {
     invalid('the client-token secret looks like a Mapbox token; use a separate random secret');
   }
-  if (!validLifetime(ttlSeconds)) invalid(lifetimeMessage);
+  validLifetime(ttlSeconds);
   if (!(isFiniteNumber(clockSkewSeconds) && clockSkewSeconds >= 0)) {
     invalid('`clockSkewSeconds` must be a number of seconds, 0 or more');
   }
 
   return {
     issue: (claims, options) => {
-      const given: unknown = typeof claims === 'object' && claims !== null ? JSON.parse(serialized(claims)) : undefined;
-      const subject = typeof given === 'object' && given !== null ? (given as { sub?: unknown }).sub : undefined;
-      if (typeof subject !== 'string' || subject === '') {
-        invalid('tokens.issue() needs a non-empty string `sub`');
+      const given: unknown = isObject(claims) ? JSON.parse(serialized(claims)) : undefined;
+      const subject = propertyOf(given, 'sub');
+      if (!isObject(given) || typeof subject !== 'string' || subject === '') {
+        return invalid('tokens.issue() needs a non-empty string `sub`');
       }
-      const lifetime = optionsOf(options, ['ttlSeconds'], 'tokens.issue()').ttlSeconds ?? ttlSeconds;
-      if (!validLifetime(lifetime)) invalid(lifetimeMessage);
+      const lifetime = validLifetime(
+        optionsOf(options, { ttlSeconds: true }, 'tokens.issue()').ttlSeconds ?? ttlSeconds,
+      );
       const issuedAt = Math.floor(Date.now() / 1000);
       const expiresAt = issuedAt + Math.ceil(lifetime);
       const payload = {
-        ...(given as object),
+        ...given,
         typ: tokenType,
         iat: issuedAt,
         exp: expiresAt,
@@ -135,7 +133,7 @@ export const createClientTokens = (options: ClientTokensOptions): ClientTokens =
         return null;
       }
       const { typ: _type, jti: _identifier, ...verified } = claims;
-      return verified as VerifiedClientToken;
+      return { ...verified, sub: claims.sub, iat: claims.iat, exp: claims.exp };
     },
   };
 };
