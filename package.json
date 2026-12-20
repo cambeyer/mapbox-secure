@@ -1,6 +1,6 @@
 {
   "name": "mapbox-secure",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Keep your Mapbox access token off the client. Serve Mapbox GL JS through your own authenticated, allowlisted endpoint, with optional short-lived per-user tokens.",
   "keywords": [
     "access-control",
@@ -74,14 +74,14 @@
     "prepublishOnly": "npm run check && npm test && npm run build"
   },
   "devDependencies": {
-    "@biomejs/biome": "^2.6.10",
+    "@biomejs/biome": "^2.6.11",
     "@types/express": "^5.0.6",
-    "@types/node": "^26.6.11",
+    "@types/node": "^26.6.12",
     "express": "^5.3.0",
-    "fastify": "^5.12.8",
-    "mapbox-gl": "^3.36.1",
-    "playwright-core": "^1.65.2",
-    "typescript": "^7.0.2"
+    "fastify": "^5.12.10",
+    "mapbox-gl": "^3.37.1",
+    "playwright-core": "^1.66.1",
+    "typescript": "^7.1.2"
   },
   "peerDependencies": {
     "mapbox-gl": ">=3.26.0"

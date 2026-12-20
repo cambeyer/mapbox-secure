@@ -55,11 +55,15 @@ const mountMismatch = (received: string, basePath: string) => {
     .map(({ index }) => index)
     .find((index) => isMapboxPath(path.slice(index)));
   if (start === undefined) return null;
+  const prefix = path.slice(0, start);
   const segments = path.slice(start + 1).split('/');
   const root = `/${segments.slice(0, segments.findIndex((segment) => /^v\d+$/.test(segment)) + 1).join('/')}`;
   return {
-    received: `received "${path.slice(0, start)}${root}/…", but basePath is ${quoted(basePath)}`,
-    fix: `set basePath: ${quoted(path.slice(0, start))}`,
+    received: `received "${prefix}${root}/…", but basePath is ${quoted(basePath)}`,
+    fix:
+      prefix.toLowerCase() === basePath.toLowerCase()
+        ? 'match the letter case of basePath'
+        : `set basePath: ${quoted(prefix)}`,
   };
 };
 
@@ -110,7 +114,7 @@ const nodeTarget = (request: ExpressRequest, basePath: string): string | null =>
   const mount = trimTrailingSlashes(mountPath(request, url));
   if (mount.toLowerCase().endsWith(basePath.toLowerCase())) return url;
   const partOfBasePath = mount !== '' && basePath.toLowerCase().startsWith(`${mount.toLowerCase()}/`);
-  return partOfBasePath ? stripBasePath(`${mount}${url}`, basePath) : stripBasePath(url, basePath);
+  return stripBasePath(url, partOfBasePath ? basePath.slice(mount.length) : basePath);
 };
 
 const mergedVary = (existing: unknown, added: string | undefined) => {

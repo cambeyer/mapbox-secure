@@ -109,8 +109,14 @@ export const createKeeper = ({
   baseUrl: string;
 }) => {
   const reportError = (error: unknown) => callSafely(onTokenError, error);
+  const reportUnlessReset = () => {
+    const { calls } = state;
+    return (error: unknown) => {
+      if (calls === state.calls) reportError(error);
+    };
+  };
   const refreshInBackground = () => {
-    refreshToken().catch(reportError);
+    refreshToken().catch(reportUnlessReset());
   };
   const pending = () => new Promise<never>(ignore);
   const browserDocument = globalThis.document;
@@ -181,12 +187,13 @@ export const createKeeper = ({
   const askAfterAnySleep = (fetchToken: TokenSource, signal: AbortSignal): Promise<Delivery> => {
     followDeviceClock();
     const started = expiryAfter(0);
+    const { jumps } = deviceClock;
     return Promise.resolve({ signal })
       .then((request) => (signal.aborted ? Promise.reject(signal.reason) : fetchToken(request)))
       .then((response) => {
         followDeviceClock();
         const delivery = { response, started, ignoredSignal: signal.aborted };
-        if (deviceClock.skipped === started.skipped) return delivery;
+        if (deviceClock.jumps === jumps) return delivery;
         attempt(() => accept(delivery), undefined);
         return askAfterAnySleep(fetchToken, signal);
       });
@@ -356,8 +363,9 @@ export const createKeeper = ({
     }
     if (state.inflight !== undefined) return state.inflight.catch(fallBack);
     if (performance.now() < state.retryAt) return Promise.resolve(fallBack());
+    const report = reportUnlessReset();
     return refreshToken().catch((error: unknown) => {
-      reportError(error);
+      report(error);
       return fallBack();
     });
   };

@@ -29,7 +29,7 @@ There is no draining: the request to Mapbox is cancelled immediately. A browser 
 
 Each cancellation emits one `cancelled` event. It records:
 
-- the stage: `authorizing`, `awaiting-upstream` (before Mapbox's response headers arrive) or `streaming` (after);
+- the stage: `authorizing`, `awaiting-upstream` (before the response starts streaming to the browser, which is moments after Mapbox's response headers arrive) or `streaming` (after);
 - the bytes already written to the response (some may still have been in transit when the browser went away).
 
 Cancellations are never reported as errors, so your error metrics stay clean.
@@ -126,6 +126,7 @@ Upstream traffic uses pooled HTTP/2 connections. They avoid a fresh TLS handshak
 - **Standby connection.** A second connection is opened before the current one reaches 75% of its stream or cancellation budget, so rotation doesn't stall requests.
 - **Idle connections.** HTTP/2 connections close after 230 seconds idle (Mapbox closes them at 240). HTTP/1.1 connections close after 60 seconds.
 - **Rotation.** A connection stops taking new requests once its cancellations plus the requests running on it reach 200. It is retired gracefully at 200 cancellations, before servers' rapid-reset protection would drop it, so the requests still running on it finish normally.
+- **Refused responses.** A response the endpoint refuses (a redirect, Mapbox refusing your token, a script) is read and dropped if it ends within 64 KB and a second, so its connection can be reused. Otherwise it is cancelled.
 - **Closing.** A retired connection, or one the server sent GOAWAY on, is closed as soon as its last request ends, even if the server never closes its side. A connection still opening when its last request ends is closed if no new request takes it over within a second (or the health-check interval, if shorter).
 
 ### Flow control

@@ -164,6 +164,21 @@ export const afterPendingInput = (delayMs: number, callback: () => void, { keepA
   };
 };
 
+const discardedBytes = 64 * 1024;
+const discardMs = 1_000;
+
+export const discard = ({ body, cancel }: UpstreamResponse): void => {
+  const left = { bytes: discardedBytes };
+  const stop = afterPendingInput(discardMs, cancel);
+  finished(body, () => stop());
+  body
+    .on('data', (chunk: Buffer) => {
+      left.bytes -= chunk.length;
+      if (left.bytes < 0) cancel();
+    })
+    .resume();
+};
+
 const http2Transport = ({ healthCheckMs, connectTimeoutMs }: Http2Settings): Transport => {
   const connectingGraceMs = Math.min(healthCheckMs, 1_000);
   const pools = new Map<string, PooledSession[]>();

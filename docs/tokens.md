@@ -26,10 +26,10 @@ Timing and clocks:
 - **Tokens with `iat` and `exp` claims**, such as those from `createClientTokens`, are timed by the token's own lifetime (`exp − iat`), counted from when the token arrives. A wrong clock on the user's device doesn't matter.
 - The client treats a token it hasn't seen as issued when it arrives, or at most `tokenTimeoutMs` after its `getToken` call started, and never more than 15 seconds after.
 - It remembers the expiry of the last 256 tokens it has seen for each `baseUrl`. A token handed back again, even to a new `secureMapbox` after a remount or a device sleep, keeps its real expiry.
-- It can't tell how old a token it sees for the first time is. So `getToken` should return a newly issued token every time (use `cache: 'no-store'`).
+- It can't tell how old a token it sees for the first time is, or how long a sleep lasted when a clock change hides it. So `getToken` should return a newly issued token every time (use `cache: 'no-store'`).
 - **Other tokens:** `expiresAt` is compared with the device's clock.
 - If the device's clock jumps (it is changed, or the device sleeps), map requests wait for a new token instead of trusting the current one, unless the token endpoint is down.
-- A `getToken` call the device slept through is made again, since its token may have been issued before the sleep.
+- A `getToken` call the device slept through, or during which its clock was changed (which can hide a sleep), is made again, since its token may have been issued before the sleep.
 
 `refreshToken()` fetches a new token now. If a refresh is already under way, it fetches another once that settles, so the token reflects changes made since.
 

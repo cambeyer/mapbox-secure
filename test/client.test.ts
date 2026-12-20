@@ -1581,6 +1581,22 @@ describe('secureMapbox recovery and validation', () => {
     assert.equal(counter.calls, 2);
   });
 
+  it('asks again when the clock was set back during the getToken call, since that can hide a sleep', async (context) => {
+    const clock = useDeviceClock(context);
+    const { counter, getToken } = countedGetToken(async (call) => {
+      if (call > 1) return tokenExpiringAt(clock.wall + 900_000, 'fresh', clock.wall);
+      const issuedBeforeSleep = tokenExpiringAt(clock.wall + 900_000, 'old', clock.wall);
+      clock.wall += 20 * 60_000 - 60 * 60_000;
+      return issuedBeforeSleep;
+    });
+    const secure = secureWith({ getToken });
+    await secure.ready;
+    const sent = secure.transformRequest(tileUrl());
+    assert.ok(!(sent instanceof Promise));
+    assert.match(String(tokenOf(sent)), /\.signaturefresh$/);
+    assert.equal(counter.calls, 2);
+  });
+
   it('accepts a token issued again after a sleep during its call, even within the same second', async (context) => {
     const clock = useDeviceClock(context);
     const tokens = createClientTokens({ secret: 'client-test-secret-that-is-long-enough-0123', ttlSeconds: 900 });
@@ -2060,6 +2076,25 @@ describe('secureMapbox reset()', () => {
     await advanceSeconds(context, 5);
     assert.deepEqual([answers.length, followUp.value, refreshed.value], [3, 'settled', undefined]);
     assert.match(String(tokenOf(await secure.transformRequest(tileUrl()))), /\.signaturebob$/);
+  });
+
+  it('reports a failed first attempt after reset() only through reset(), even with a refresh in flight', async (context) => {
+    useFakeClock(context);
+    const { answers, getToken } = answeredByHand();
+    const errors: unknown[] = [];
+    const secure = secureWith({ getToken, onTokenError: (error) => errors.push(error) });
+    await flush();
+    answers[0]?.resolve(tokenExpiringAt(Date.now() + 900_000, 'alice'));
+    await secure.ready;
+    context.mock.timers.tick(675_000);
+    await flush();
+    assert.equal(answers.length, 2, 'a background refresh is in flight');
+    const reset = secure.reset();
+    await flush();
+    answers[2]?.reject(new Error('bob was refused'));
+    await assert.rejects(reset, /bob was refused/);
+    await flush();
+    assert.deepEqual(errors, []);
   });
 
   it('resolves at once in cookie mode, and does nothing after stop()', async () => {

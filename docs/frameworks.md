@@ -125,7 +125,7 @@ app.on(['GET', 'HEAD'], '/mapbox/*', (context) =>
 );
 ```
 
-- Register app-wide header middleware such as `secureHeaders()` for your other routes only: it replaces the handler's `Content-Security-Policy`.
+- If you give `secureHeaders()` a `contentSecurityPolicy`, register it for your other routes only: it replaces the handler's `Content-Security-Policy`.
 - `@hono/node-server` prints a response that fails after its headers went out (Mapbox cut it short) with `console.error`, on top of the handler's `error` event. The browser sees the connection reset either way.
 - Keep `etag()` off the endpoint too: it buffers whole responses, so a browser that cancels no longer cancels the request to Mapbox.
 
@@ -296,7 +296,7 @@ Two `localhost` ports also count as `same-site`. In development, prefer your dev
 
 ## GL JS assets: RTL text and PMTiles
 
-GL JS loads its WebAssembly decoders, its RTL text shaper (from 3.33) and the PMTiles plugin from `/mapbox-gl-js/…` at the root of the endpoint's origin, because `baseApiUrl` points there. `secureMapbox` moves them back to `staticAssetsOrigin` (`https://api.mapbox.com` by default) when you pass GL JS's default export (3.26–3.36). No token is involved in these files.
+GL JS loads its WebAssembly decoders, its RTL text shaper (from 3.33) and the PMTiles plugin from `/mapbox-gl-js/…` at the root of the endpoint's origin, because `baseApiUrl` points there. `secureMapbox` moves them back to `staticAssetsOrigin` (`https://api.mapbox.com` by default) when you pass GL JS's default export (3.26–3.37). No token is involved in these files.
 
 You need `mapboxGlAssets()` only:
 

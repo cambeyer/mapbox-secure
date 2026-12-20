@@ -447,6 +447,46 @@ describe('HTTP/2 streams', () => {
     assert.equal(upstream.sessions(), 1, 'cancelled streams no longer count against the connection');
   });
 
+  it('keeps the connection for refused responses that arrived in full, as when Mapbox refuses the token', async (context) => {
+    const upstream = await rawHttp2(context, (stream) => {
+      const body = '{"message":"Not Authorized - Invalid Token"}';
+      stream.respond({ ':status': 401, 'content-type': 'application/json', 'content-length': String(body.length) });
+      stream.end(body);
+    });
+    const { endpoint } = await handlerFor(context, upstream.url);
+    const statuses = await sequence(
+      Array.from({ length: 250 }, (_unused, index) => index),
+      async (index) => (await endpoint.handleRequest(appRequest(tile(index)))).status,
+    );
+    assert.deepEqual(new Set(statuses), new Set([502]));
+    assert.equal(upstream.sessions(), 1, 'refused responses are not counted as cancellations');
+  });
+
+  it('still cancels a refused response whose body goes on or never ends, instead of waiting for it', async (context) => {
+    const closed = [Promise.withResolvers<number>(), Promise.withResolvers<number>()];
+    const upstream = await rawHttp2(context, (stream, index) => {
+      stream.respond({ ':status': 302, location: '/elsewhere', 'content-type': 'text/html' });
+      const timer = setInterval(() => {
+        if (index === 1) stream.write(Buffer.alloc(16_384, 1));
+      }, 5);
+      stream.on('close', () => {
+        clearInterval(timer);
+        closed[index - 1]?.resolve(stream.rstCode);
+      });
+    });
+    const { endpoint } = await handlerFor(context, upstream.url);
+    const elapsed = await timed(async () => {
+      const statuses = await sequence(
+        [1, 2],
+        async (index) => (await endpoint.handleRequest(appRequest(tile(index)))).status,
+      );
+      assert.deepEqual(statuses, [502, 502]);
+      const codes = await Promise.all(closed.map(({ promise }) => promise));
+      assert.deepEqual(codes, [http2.constants.NGHTTP2_CANCEL, http2.constants.NGHTTP2_CANCEL]);
+    });
+    assert.ok(elapsed < 1_800, `took ${Math.round(elapsed)} ms`);
+  });
+
   it("opens another connection only as the server's stream limit nears, keeping at most one in reserve", async (context) => {
     const upstream = await rawHttp2(
       context,
@@ -722,6 +762,27 @@ describe('HTTP/1.1 fallback', () => {
       await until(() => held.length === (wave + 1) * 50, 2_000);
     });
     assert.equal(await lengthOf(send('/quick', AbortSignal.timeout(2_000))), 2);
+  });
+
+  it('keeps the keep-alive connection for refused responses that arrived in full', async (context) => {
+    const mock = await startMockMapbox(context);
+    mock.use((_incoming, response) => {
+      const body = '{"message":"Not Authorized - Invalid Token"}';
+      response.writeHead(401, { 'content-type': 'application/json', 'content-length': String(body.length) });
+      response.end(body);
+      return true;
+    });
+    const { endpoint } = endpointWithEvents({ upstream: mock.url, http2: false });
+    const statuses = await sequence(
+      Array.from({ length: 10 }, (_unused, index) => index),
+      async (index) => {
+        const { status } = await endpoint.handleRequest(appRequest(tile(index)));
+        await wait(20);
+        return status;
+      },
+    );
+    assert.deepEqual(new Set(statuses), new Set([502]));
+    assert.equal(mock.connections(), 1);
   });
 
   it('retries once on a fresh connection when a reused keep-alive connection was already closed', async (context) => {

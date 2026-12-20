@@ -35,6 +35,7 @@ import {
   withoutParameters,
 } from './shared.ts';
 import type { AuthorizedRequestInfo, MapboxEvent, MapboxRequestInfo } from './types.ts';
+import { discard } from './upstream.ts';
 
 const browserIdleAllowance = 4;
 
@@ -147,7 +148,8 @@ export const createCore = <Principal>(settings: Settings<Principal>): CoreHandle
       return exchange.cancel('awaiting-upstream');
     }
     if (typeof plan === 'string') {
-      abandon();
+      watch.stop();
+      discard(upstream);
       const failure = upstream.status === 401 ? failures.refusedToken : failures.unexpected;
       return exchange.fail(new Error(`Unexpected upstream ${plan}`), failure);
     }

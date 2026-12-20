@@ -154,6 +154,22 @@ describe('Express', () => {
     assert.deepEqual(statuses, [200, 200, 200, 403, 404, 404, 200, 200, 'below-ok']);
   });
 
+  it('takes the part of basePath that Express matched in any letter case, and the rest exactly', async (context) => {
+    const app = express();
+    app.use('/mapbox', handlerFor(() => true).middleware);
+    app.use('/a', handlerFor(() => true, '/a/mapbox').middleware);
+    const server = await serve(context, app);
+    const statuses = await sequence(
+      [
+        '/MAPBOX/styles/v1/mapbox/streets-v12',
+        '/A/mapbox/styles/v1/mapbox/streets-v12',
+        '/a/MAPBOX/styles/v1/mapbox/streets-v12',
+      ],
+      async (path) => (await request(`${server.url}${path}`)).status,
+    );
+    assert.deepEqual(statuses, [200, 200, 404]);
+  });
+
   it('leaves alone a response another handler has started, and never contacts Mapbox for it', async (context) => {
     const { endpoint: mapbox, events } = endpointWithEvents({
       upstream: mock().url,
@@ -463,6 +479,14 @@ describe('web handler (Next.js route handlers, Hono, …)', () => {
       warnings.map((warning) => warning.message),
       [`mapbox-secure: answered 404: ${mismatch}`],
     );
+  });
+
+  it('says to match the letter case of basePath when only that differs, rather than to change basePath', async () => {
+    const response = await endpoint().handleRequest(appRequest('/MAPBOX/styles/v1/mapbox/streets-v12'));
+    assert.deepEqual(await response.json(), {
+      message:
+        'Not found: received "/MAPBOX/styles/v1/…", but basePath is "/mapbox"; match the letter case of basePath',
+    });
   });
 
   it('looks for the Mapbox path only near the start, so long unmatched paths stay cheap', async () => {

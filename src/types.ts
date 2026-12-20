@@ -42,10 +42,7 @@ export interface RuleObject<Principal = unknown> {
 }
 
 export type AllowRule<Principal = unknown> =
-  | string
-  | RegExp
-  | ((request: AuthorizedRequestInfo<Principal>) => Awaitable<boolean>)
-  | RuleObject<Principal>;
+  string | RegExp | ((request: AuthorizedRequestInfo<Principal>) => Awaitable<boolean>) | RuleObject<Principal>;
 
 export type DenyReason =
   | 'method-not-allowed'

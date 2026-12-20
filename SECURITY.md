@@ -32,12 +32,13 @@ These are refused with `403 blocked-path` even if a rule matches, and even in re
 
 - Percent-encoded letters, digits and `-._~` are decoded first, so `/%74okens` is `/tokens` and `%61cme` is `acme`. Put access rules in `authorize` and `allow`, not in path-matching middleware in front of the handler: only the handler's own checks see the path exactly as it is forwarded.
 - An encoded `/` (`%2F`) or `\` (`%5C`) inside a segment is allowed, and forwarded still encoded. Static Images overlays, geocoding queries such as `Unit 3%2F45`, and Address Autofill need this.
-- A segment is refused (`400 invalid-path`) if, fully decoded (`%252F` counts as `/`), it is empty, starts or ends with `/` or `\`, has a `.` or `..` piece, contains NUL, or is escaped more than 4 levels deep.
+- A segment is refused (`400 invalid-path`) if, fully decoded (`%252F` counts as `/`), it is empty, starts with `/` or `\`, has a `.` or `..` piece, contains NUL, or is escaped more than 4 levels deep.
 - Also refused: `//`, a raw `\`, malformed `%` escapes, `#`, characters outside printable ASCII, and targets over 4096 characters.
 - Blocked APIs, the `sku` requirement and map-session handling are checked against three readings: the path as forwarded, the fully decoded path, and the decoded path with separators collapsed. So `/tokens%2Fv2` stays blocked. (Live probes showed Mapbox doesn't decode `%2F` when routing, so this is defence in depth.)
 - Allowlist rules match the path as forwarded. A glob's `*` matches within one segment, including `%2F`.
 - The path and query that are checked are what is forwarded, except that Node's URL parser percent-encodes a few characters such as `"` and `{`, which doesn't change what they mean.
 - Express 4 itself collapses a `//` straight after the mount path, so there the request is served as the single-slash path.
+- `handleRequest` gets a web `Request`, whose URL has already resolved `.` and `..` segments (even encoded) and turned `\` into `/`. There the request is served as the resolved path, which is the path that is checked and forwarded, so it is never refused for them.
 
 ## Query parameters
 
